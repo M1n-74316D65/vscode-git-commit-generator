@@ -1,13 +1,11 @@
 import * as vscode from 'vscode';
 import { registerCommands } from './commands';
-import { registerConfigCommands } from './config-commands';
+import { registerConfigCommands, EXTENSION_SETTINGS_QUERY } from './config-commands';
 import { GitManager } from './git';
 import { ConfigManager } from './config';
 import { LLMManager } from './llm';
 import { LogManager } from './logger';
 import { NotificationManager } from './notifications';
-
-const EXTENSION_SETTINGS_QUERY = '@ext:m1n.vscode-llm-api-git-commit-generator';
 
 export async function activate(context: vscode.ExtensionContext) {
   LogManager.initialize(context);

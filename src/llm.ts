@@ -475,19 +475,9 @@ export class LLMManager {
    * Check if error is retryable (rate limits, timeouts, temporary server errors)
    */
   private static isRetryableError(error: vscode.LanguageModelError): boolean {
-    if (error.cause instanceof Error) {
-      const causeMessage = error.cause.message.toLowerCase();
-      return (
-        causeMessage.includes('rate_limit') ||
-        causeMessage.includes('timeout') ||
-        causeMessage.includes('temporarily') ||
-        causeMessage.includes('503') ||
-        causeMessage.includes('502') ||
-        causeMessage.includes('504')
-      );
-    }
-    // Fallback to the error's own message when there is no cause
-    const message = (error.message || '').toLowerCase();
+    const message = (
+      error.cause instanceof Error ? error.cause.message : error.message || ''
+    ).toLowerCase();
     return (
       message.includes('rate_limit') ||
       message.includes('timeout') ||

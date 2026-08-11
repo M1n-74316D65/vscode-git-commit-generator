@@ -9,8 +9,7 @@ const execFileAsync = promisify(execFile);
 
 // Constants
 const GIT_COMMAND_TIMEOUT_MS = 30000;
-const MAX_DIFF_SIZE_BYTES = 1024 * 1024; // 1MB
-const EXEC_MAX_BUFFER = 8 * 1024 * 1024; // 8MB, comfortably above MAX_DIFF_SIZE_BYTES
+const EXEC_MAX_BUFFER = 8 * 1024 * 1024; // 8MB, comfortably above preferred diff sizes
 const UNTRACKED_DIFF_CONCURRENCY = 4;
 const DEFAULT_RECENT_COMMITS_COUNT = 10;
 const MAX_RECENT_COMMITS_COUNT = 50;
@@ -251,11 +250,6 @@ export class GitManager {
       return undefined;
     }
 
-    // Check diff size
-    if (Buffer.byteLength(filtered, 'utf8') > MAX_DIFF_SIZE_BYTES) {
-      LogManager.warn('Git diff exceeds the preferred prompt size');
-    }
-
     const stats = GitManager.computeStatsFromDiff(filtered);
 
     return {
@@ -379,25 +373,6 @@ export class GitManager {
   }
 
   /**
-   * Parse git diff stats
-   */
-  static parseStats(statOutput: string): GitDiffStats {
-    const lines = statOutput.trim().split('\n');
-    const lastLine = lines[lines.length - 1];
-
-    // Parse the summary line like: " 5 files changed, 100 insertions(+), 50 deletions(-)"
-    const fileMatch = lastLine.match(/(\d+) file(s?) changed/);
-    const insertionMatch = lastLine.match(/(\d+) insertion/);
-    const deletionMatch = lastLine.match(/(\d+) deletion/);
-
-    return {
-      filesChanged: fileMatch ? parseInt(fileMatch[1]) : 0,
-      insertions: insertionMatch ? parseInt(insertionMatch[1]) : 0,
-      deletions: deletionMatch ? parseInt(deletionMatch[1]) : 0,
-    };
-  }
-
-  /**
    * Set commit message in the Git SCM input box
    */
   async setCommitMessage(message: string): Promise<boolean> {
@@ -414,20 +389,11 @@ export class GitManager {
         return false;
       }
 
-      // Resolve the repository matching the diffed cwd first,
-      // falling back to the active editor's repository
-      const cwdUri = vscode.Uri.file(this.cwd);
-      let repo = GitManager.resolveRepository(git, cwdUri);
+      // Resolve the repository matching the diffed cwd
+      // (resolveRepository falls back to the first repository)
+      const repo = GitManager.resolveRepository(git, vscode.Uri.file(this.cwd))!;
 
-      if (!repo && vscode.window.activeTextEditor) {
-        repo = GitManager.resolveRepository(git, vscode.window.activeTextEditor.document.uri);
-      }
-
-      if (!repo) {
-        repo = git.repositories[0];
-      }
-
-      if (!repo || !repo.inputBox) {
+      if (!repo.inputBox) {
         LogManager.error('The target Git SCM input is unavailable');
         return false;
       }

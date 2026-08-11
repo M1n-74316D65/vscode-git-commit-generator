@@ -91,13 +91,8 @@ export function registerCommands(context: vscode.ExtensionContext): void {
       let diff;
       if (scope === 'auto') {
         const stagedDiff = await gitManager.getDiff('staged', config.excludeFiles);
-        if (stagedDiff) {
-          effectiveScope = 'staged';
-          diff = stagedDiff;
-        } else {
-          effectiveScope = 'all';
-          diff = await gitManager.getDiff('all', config.excludeFiles);
-        }
+        effectiveScope = resolveScope('auto', Boolean(stagedDiff));
+        diff = stagedDiff ?? (await gitManager.getDiff('all', config.excludeFiles));
       } else {
         effectiveScope = scope;
         diff = await gitManager.getDiff(effectiveScope, config.excludeFiles);

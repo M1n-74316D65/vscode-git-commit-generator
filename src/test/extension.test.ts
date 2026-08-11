@@ -148,24 +148,6 @@ suite('Git Commit Generator', () => {
     }
   });
 
-  test('parseStats parses the git diff summary line', () => {
-    const stats = GitManager.parseStats(
-      ' src/a.ts | 10 +++---\n src/b.ts |  2 +-\n 5 files changed, 100 insertions(+), 50 deletions(-)'
-    );
-
-    assert.strictEqual(stats.filesChanged, 5);
-    assert.strictEqual(stats.insertions, 100);
-    assert.strictEqual(stats.deletions, 50);
-  });
-
-  test('parseStats returns zeros for empty output', () => {
-    const stats = GitManager.parseStats('');
-
-    assert.strictEqual(stats.filesChanged, 0);
-    assert.strictEqual(stats.insertions, 0);
-    assert.strictEqual(stats.deletions, 0);
-  });
-
   test('sanitizeRecentCommitsCount clamps and sanitizes input', () => {
     assert.strictEqual(sanitizeRecentCommitsCount(10), 10);
     assert.strictEqual(sanitizeRecentCommitsCount(0), 0);
@@ -335,6 +317,24 @@ suite('Git Commit Generator', () => {
 
     // No patterns → unchanged
     assert.strictEqual(filterDiffSections(diff, []), diff);
+  });
+
+  test('filterDiffSections preserves content before the first section header', () => {
+    const diff = [
+      'warning: LF will be replaced by CRLF',
+      'diff --git a/src/app.ts b/src/app.ts',
+      '@@ -1 +1 @@',
+      '+code',
+      'diff --git a/.env b/.env',
+      '@@ -1 +1 @@',
+      '+SECRET=x',
+    ].join('\n');
+
+    const filtered = filterDiffSections(diff, ['**/.env*']);
+
+    assert.ok(filtered.startsWith('warning: LF will be replaced by CRLF'));
+    assert.ok(filtered.includes('src/app.ts'));
+    assert.ok(!filtered.includes('SECRET'));
   });
 
   test('resolveScope maps auto to staged when staged changes exist', () => {

@@ -63,7 +63,7 @@ Debug: F5 in VS Code (`.vscode/launch.json` "Run Extension", preLaunchTask = def
 - `src/glob.ts` — zero-dep glob matcher + diff-section filter for `excludeFiles`
 - `src/config.ts`, `src/config-commands.ts` — settings access and the 5 config commands
 - `.vscode-test.js` — test runner config
-- `README.md`, `CHANGELOG.md` — user docs; CHANGELOG follows Keep-a-Changelog/SemVer. NOTE: README links to a `CONTRIBUTING.md` that does not exist.
+- `README.md`, `CHANGELOG.md` — user docs; CHANGELOG follows Keep-a-Changelog/SemVer
 
 ## Runtime/Tooling Preferences
 

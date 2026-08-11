@@ -5,7 +5,29 @@ import { CommitStyle } from './types';
 import { LogManager } from './logger';
 import { NotificationManager } from './notifications';
 
-const EXTENSION_SETTINGS_QUERY = '@ext:m1n.vscode-llm-api-git-commit-generator';
+export const EXTENSION_SETTINGS_QUERY = '@ext:m1n.vscode-llm-api-git-commit-generator';
+
+// Warn that no language models are available and offer follow-up actions
+async function showNoModelsWarning(): Promise<void> {
+  const translation = ConfigManager.getTranslation();
+  const result = await vscode.window.showWarningMessage(
+    translation.messages.noModelsWithCopilot,
+    translation.messages.installCopilot,
+    translation.messages.openSettings
+  );
+
+  if (result === translation.messages.installCopilot) {
+    await vscode.commands.executeCommand(
+      'vscode.open',
+      vscode.Uri.parse('vscode:extension/GitHub.copilot')
+    );
+  } else if (result === translation.messages.openSettings) {
+    await vscode.commands.executeCommand(
+      'workbench.action.openSettings',
+      EXTENSION_SETTINGS_QUERY
+    );
+  }
+}
 
 // Style definitions with categories for QuickPick
 interface StyleDefinition {
@@ -74,23 +96,7 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
             const allModels = await vscode.lm.selectChatModels({});
             
             if (allModels.length === 0) {
-              const result = await vscode.window.showWarningMessage(
-                translation.messages.noModelsWithCopilot,
-                translation.messages.installCopilot,
-                translation.messages.openSettings
-              );
-              
-              if (result === translation.messages.installCopilot) {
-                await vscode.commands.executeCommand(
-                  'vscode.open',
-                  vscode.Uri.parse('vscode:extension/GitHub.copilot')
-                );
-              } else if (result === translation.messages.openSettings) {
-                await vscode.commands.executeCommand(
-                  'workbench.action.openSettings',
-                  EXTENSION_SETTINGS_QUERY
-                );
-              }
+              await showNoModelsWarning();
               return;
             }
 
@@ -101,8 +107,7 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
               label: model.name,
               description: `${model.vendor} · ${model.family}`,
               detail: `${model.maxInputTokens.toLocaleString()} input tokens`,
-              model: model,
-              picked: model.family === config.get('modelFamily', 'gpt-4o')
+              model: model
             }));
 
             progress.report({ increment: 50, message: translation.messages.showingModelSelection });
@@ -164,23 +169,7 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
             const models = await vscode.lm.selectChatModels({});
 
             if (models.length === 0) {
-              const result = await vscode.window.showWarningMessage(
-                translation.messages.noModelsWithCopilot,
-                translation.messages.installCopilot,
-                translation.messages.openSettings
-              );
-
-              if (result === translation.messages.installCopilot) {
-                await vscode.commands.executeCommand(
-                  'vscode.open',
-                  vscode.Uri.parse('vscode:extension/GitHub.copilot')
-                );
-              } else if (result === translation.messages.openSettings) {
-                await vscode.commands.executeCommand(
-                  'workbench.action.openSettings',
-                  '@ext:GitHub.copilot'
-                );
-              }
+              await showNoModelsWarning();
               return;
             }
 
@@ -239,8 +228,7 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
             label: style.label,
             description: style.format,
             detail: style.id === currentStyle ? `$(check) ${translation.messages.currentStyle.replace('{0}', style.label)}` : '',
-            styleId: style.id,
-            picked: style.id === currentStyle
+            styleId: style.id
           });
         });
       });

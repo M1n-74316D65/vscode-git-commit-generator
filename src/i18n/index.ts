@@ -7,7 +7,11 @@ export const translations = {
 };
 
 export type Language = keyof typeof translations;
+export type Translation = typeof en;
 
-export function getTranslation(lang: string): typeof en {
-  return translations[lang as Language] || translations.en;
+export function getTranslation(lang: string): Translation {
+  if (Object.hasOwn(translations, lang)) {
+    return translations[lang as Language];
+  }
+  return translations.en;
 }

@@ -5,6 +5,9 @@ on:
     branches: [master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -15,6 +18,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Use Bun
         uses: oven-sh/setup-bun@v2
@@ -33,7 +38,15 @@ jobs:
           VSCODE_TEST_VERSION: ${{ matrix.vscode-version }}
 
       - name: Check whitespace
-        run: git diff --check
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --no-tags origin "${GITHUB_BASE_REF}"
+            git diff --check "origin/${GITHUB_BASE_REF}...HEAD"
+          elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+            git diff --check HEAD~1..HEAD
+          else
+            git diff --check "$(git hash-object -t tree /dev/null)" HEAD
+          fi
 
   package:
     runs-on: ubuntu-latest
@@ -60,5 +73,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: git-commit-generator-vsix
-          path: artifacts/vsix/git-commit-generator.vsix
+          path: artifacts/vsix/*.vsix
           retention-days: 30

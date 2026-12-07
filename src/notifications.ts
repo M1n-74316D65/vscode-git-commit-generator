@@ -2,22 +2,123 @@ import * as vscode from 'vscode';
 import { ConfigManager } from './config';
 import { LogManager } from './logger';
 
+export interface NotificationAction {
+  label: string;
+  action: () => Thenable<unknown> | void;
+}
+
 export class NotificationManager {
   private static pendingErrors = new Set<string>();
+  private static pendingWarnings = new Set<string>();
+  private static pendingInfos = new Set<string>();
 
-  static showError(message: string, logMessage: string, error?: unknown): void {
+  static showError(
+    message: string,
+    logMessage = 'Operation failed',
+    error?: unknown
+  ): Promise<void> {
     LogManager.error(logMessage, error);
-    if (this.pendingErrors.has(message)) {
-      return;
-    }
-    this.pendingErrors.add(message);
 
-    const openLogs = ConfigManager.getTranslation().messages.openLogs;
-    void vscode.window.showErrorMessage(message, openLogs).then((selection) => {
-      this.pendingErrors.delete(message);
-      if (selection === openLogs) {
-        LogManager.show();
-      }
-    });
+    const actions: NotificationAction[] = LogManager.isInitialized()
+      ? [
+          {
+            label: ConfigManager.getTranslation().messages.openLogs,
+            action: () => LogManager.show(),
+          },
+        ]
+      : [];
+
+    return this.showDeduped(
+      this.pendingErrors,
+      message,
+      actions,
+      (text, ...items) => vscode.window.showErrorMessage(text, ...items)
+    );
+  }
+
+  static showWarning(
+    message: string,
+    actions: readonly NotificationAction[] = [],
+    logMessage?: string
+  ): Promise<void> {
+    if (logMessage) {
+      LogManager.warn(logMessage);
+    }
+
+    return this.showDeduped(
+      this.pendingWarnings,
+      message,
+      actions,
+      (text, ...items) => vscode.window.showWarningMessage(text, ...items)
+    );
+  }
+
+  static showInfo(
+    message: string,
+    actions: readonly NotificationAction[] = [],
+    logMessage?: string
+  ): Promise<void> {
+    if (logMessage) {
+      LogManager.info(logMessage);
+    }
+
+    return this.showDeduped(
+      this.pendingInfos,
+      message,
+      actions,
+      (text, ...items) => vscode.window.showInformationMessage(text, ...items)
+    );
+  }
+
+  static resetPendingForTests(): void {
+    this.pendingErrors.clear();
+    this.pendingWarnings.clear();
+    this.pendingInfos.clear();
+  }
+
+  private static showDeduped(
+    pending: Set<string>,
+    message: string,
+    actions: readonly NotificationAction[],
+    display: (text: string, ...items: string[]) => Thenable<string | undefined>
+  ): Promise<void> {
+    if (pending.has(message)) {
+      return Promise.resolve();
+    }
+    pending.add(message);
+
+    const labels = actions.map((item) => item.label);
+    let shown: Thenable<string | undefined>;
+    try {
+      shown = display(message, ...labels);
+    } catch (displayError) {
+      pending.delete(message);
+      LogManager.error('Notification display failed', displayError);
+      return Promise.resolve();
+    }
+
+    return Promise.resolve(shown)
+      .then((selection) => {
+        pending.delete(message);
+        if (!selection) {
+          return undefined;
+        }
+        const matched = actions.find((item) => item.label === selection);
+        if (!matched) {
+          return undefined;
+        }
+        return Promise.resolve()
+          .then(() => matched.action())
+          .catch((actionError) => {
+            LogManager.error('Notification action failed', actionError);
+          });
+      })
+      .catch((displayError) => {
+        LogManager.error('Notification display failed', displayError);
+      })
+      .finally(() => {
+        pending.delete(message);
+      })
+      .then(() => undefined);
   }
 }

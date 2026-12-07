@@ -5,6 +5,8 @@ module.exports = defineConfig({
   version: process.env.VSCODE_TEST_VERSION || 'stable',
   workspaceFolder: '.',
   mocha: {
+    ui: 'tdd',
     timeout: 20000,
+    failZero: true,
   },
 });

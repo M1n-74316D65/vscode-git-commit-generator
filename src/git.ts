@@ -1,21 +1,47 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { GitDiff, GitDiffStats } from './types';
-import { filterDiffSections, matchesGlob } from './glob';
+import { createGlobMatcher, filterDiffSections } from './glob';
 import { LogManager } from './logger';
 
 const execFileAsync = promisify(execFile);
 
 // Constants
 const GIT_COMMAND_TIMEOUT_MS = 30000;
+const GIT_VERSION_MAX_BUFFER = 64 * 1024;
 const EXEC_MAX_BUFFER = 8 * 1024 * 1024; // 8MB, comfortably above preferred diff sizes
 const UNTRACKED_DIFF_CONCURRENCY = 4;
+const MAX_UNTRACKED_FILE_BYTES = 1024 * 1024; // 1MB per untracked/unborn file
+const MAX_UNTRACKED_FILES = 100;
+const MAX_UNTRACKED_TOTAL_DIFF_BYTES = 4 * 1024 * 1024; // 4MB total untracked diff output
+const MAX_PATHSPEC_ARGS = 256;
+const MAX_PATHSPEC_BYTES = 16 * 1024;
 const DEFAULT_RECENT_COMMITS_COUNT = 10;
 const MAX_RECENT_COMMITS_COUNT = 50;
 
+const SAFE_GIT_DIFF_CONFIG_ARGS = [
+  '-c',
+  'color.ui=false',
+  '-c',
+  'core.quotepath=false',
+  '-c',
+  'diff.noprefix=false',
+  '-c',
+  'diff.mnemonicPrefix=false',
+] as const;
+
+const SAFE_GIT_DIFF_FLAGS = [
+  '--no-color',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
+  '--no-ext-diff',
+  '--no-textconv',
+] as const;
+
 /**
- * Coerce the recentCommitsCount setting into a safe integer for shell interpolation.
+ * Coerce the recentCommitsCount setting into a safe integer for `execFile` git CLI arguments.
  * Falls back to the default on NaN/garbage, clamps to 0..MAX.
  */
 export function sanitizeRecentCommitsCount(value: unknown): number {
@@ -26,12 +52,13 @@ export function sanitizeRecentCommitsCount(value: unknown): number {
   return Math.min(Math.max(Math.round(parsed), 0), MAX_RECENT_COMMITS_COUNT);
 }
 
-interface GitApiRepository {
+export interface GitApiRepository {
   rootUri: vscode.Uri;
   inputBox?: { value: string };
 }
 
-interface GitApi {
+export interface GitApi {
+  git?: { path?: string };
   repositories: GitApiRepository[];
   getRepository?: (uri: vscode.Uri) => GitApiRepository | null | undefined;
 }
@@ -41,20 +68,178 @@ interface GitCommandError extends Error {
   stdout?: string;
 }
 
+interface ChangedFileEntry {
+  paths: string[];
+}
+
+function createAbortError(): Error {
+  const error = new Error('The operation was aborted');
+  error.name = 'AbortError';
+  (error as NodeJS.ErrnoException).code = 'ABORT_ERR';
+  return error;
+}
+
+function isAbortError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const code = (error as NodeJS.ErrnoException).code;
+  return error.name === 'AbortError' || code === 'ABORT_ERR';
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
+
+function normalizePathForComparison(fsPath: string): string {
+  const slashNormalized = fsPath.replace(/\\/g, '/');
+  const trimmed = slashNormalized.replace(/\/+$/, '') || '/';
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? trimmed.toLowerCase()
+    : trimmed;
+}
+
+function tryRealpath(fsPath: string): string {
+  try {
+    return fs.realpathSync(fsPath);
+  } catch {
+    return fsPath;
+  }
+}
+
+function isNormalizedPathInside(target: string, root: string): boolean {
+  if (target === root) {
+    return true;
+  }
+  if (root === '/') {
+    return target.startsWith('/');
+  }
+  return target.startsWith(`${root}/`);
+}
+
+function isSamePath(leftFsPath: string, rightFsPath: string): boolean {
+  if (normalizePathForComparison(leftFsPath) === normalizePathForComparison(rightFsPath)) {
+    return true;
+  }
+  return (
+    normalizePathForComparison(tryRealpath(leftFsPath)) ===
+    normalizePathForComparison(tryRealpath(rightFsPath))
+  );
+}
+
+function isSameOrInside(targetFsPath: string, rootFsPath: string): boolean {
+  const directTarget = normalizePathForComparison(targetFsPath);
+  const directRoot = normalizePathForComparison(rootFsPath);
+  if (isNormalizedPathInside(directTarget, directRoot)) {
+    return true;
+  }
+  const realTarget = normalizePathForComparison(tryRealpath(targetFsPath));
+  const realRoot = normalizePathForComparison(tryRealpath(rootFsPath));
+  return isNormalizedPathInside(realTarget, realRoot);
+}
+
+function deduplicatePaths(paths: string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+
+  for (const rawPath of paths) {
+    const key = normalizePathForComparison(tryRealpath(rawPath));
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(rawPath);
+    }
+  }
+
+  return unique;
+}
+
+function parseNameStatusZ(output: string): ChangedFileEntry[] {
+  const tokens = output.split('\0');
+  const entries: ChangedFileEntry[] = [];
+  let i = 0;
+
+  while (i < tokens.length) {
+    const status = tokens[i++];
+    if (!status) {
+      continue;
+    }
+
+    if (status.startsWith('R') || status.startsWith('C')) {
+      const oldPath = tokens[i++];
+      const newPath = tokens[i++];
+      if (oldPath && newPath) {
+        entries.push({ paths: [oldPath, newPath] });
+      }
+    } else {
+      const filePath = tokens[i++];
+      if (filePath) {
+        entries.push({ paths: [filePath] });
+      }
+    }
+  }
+
+  return entries;
+}
+
+function fitsPathspecBudget(pathspecs: readonly string[]): boolean {
+  if (pathspecs.length > MAX_PATHSPEC_ARGS) {
+    return false;
+  }
+  let totalBytes = 0;
+  for (const spec of pathspecs) {
+    totalBytes += Buffer.byteLength(spec, 'utf8') + 1;
+    if (totalBytes > MAX_PATHSPEC_BYTES) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sliceToPathspecBudget(pathspecs: readonly string[]): string[] {
+  const result: string[] = [];
+  let totalBytes = 0;
+
+  for (const spec of pathspecs) {
+    if (result.length >= MAX_PATHSPEC_ARGS) {
+      break;
+    }
+    const specBytes = Buffer.byteLength(spec, 'utf8') + 1;
+    if (totalBytes + specBytes > MAX_PATHSPEC_BYTES) {
+      break;
+    }
+    totalBytes += specBytes;
+    result.push(spec);
+  }
+
+  return result;
+}
+
 async function runGit(
   args: string[],
   cwd?: string,
-  acceptedExitCodes: number[] = [0]
+  acceptedExitCodes: number[] = [0],
+  signal?: AbortSignal
 ): Promise<string> {
+  throwIfAborted(signal);
+  const gitExecutable = await GitManager.resolveGitPath();
+  throwIfAborted(signal);
+
   try {
-    const { stdout } = await execFileAsync('git', args, {
+    const { stdout } = await execFileAsync(gitExecutable, args, {
       cwd,
       timeout: GIT_COMMAND_TIMEOUT_MS,
       maxBuffer: EXEC_MAX_BUFFER,
       encoding: 'utf8',
+      signal,
     });
     return stdout;
   } catch (error) {
+    if (signal?.aborted || isAbortError(error)) {
+      throw error;
+    }
+
     const gitError = error as GitCommandError;
     if (
       typeof gitError.code === 'number' &&
@@ -70,8 +255,14 @@ async function runGit(
 async function mapWithConcurrency<T, R>(
   values: T[],
   concurrency: number,
-  mapper: (value: T) => Promise<R>
+  mapper: (value: T) => Promise<R>,
+  signal?: AbortSignal
 ): Promise<R[]> {
+  throwIfAborted(signal);
+  if (values.length === 0) {
+    return [];
+  }
+
   const results = new Array<R>(values.length);
   let nextIndex = 0;
 
@@ -79,6 +270,7 @@ async function mapWithConcurrency<T, R>(
     { length: Math.min(concurrency, values.length) },
     async () => {
       for (;;) {
+        throwIfAborted(signal);
         const index = nextIndex++;
         if (index >= values.length) {
           return;
@@ -93,10 +285,33 @@ async function mapWithConcurrency<T, R>(
 }
 
 export class GitManager {
+  private static cachedGitPath: string | undefined;
   private cwd: string;
 
   constructor(cwd: string) {
     this.cwd = cwd;
+  }
+
+  /**
+   * Resolve the Git executable path from `vscode.git` v1 API, cached and falling back to `'git'`.
+   */
+  static async resolveGitPath(): Promise<string> {
+    if (this.cachedGitPath !== undefined) {
+      return this.cachedGitPath;
+    }
+
+    const git = await this.getGitApi();
+    const apiGitPath = git?.git?.path;
+    if (typeof apiGitPath === 'string' && apiGitPath.trim().length > 0) {
+      this.cachedGitPath = apiGitPath;
+      return this.cachedGitPath;
+    }
+
+    if (!vscode.extensions.getExtension('vscode.git')) {
+      this.cachedGitPath = 'git';
+    }
+
+    return 'git';
   }
 
   /**
@@ -105,7 +320,7 @@ export class GitManager {
   static async findGitRepositories(): Promise<string[]> {
     const git = await this.getGitApi();
     if (git?.repositories.length) {
-      return [...new Set(git.repositories.map((repository) => repository.rootUri.fsPath))];
+      return deduplicatePaths(git.repositories.map((repository) => repository.rootUri.fsPath));
     }
 
     const workspaceFolders = vscode.workspace.workspaceFolders;
@@ -113,17 +328,31 @@ export class GitManager {
       return [];
     }
 
-    // Try to find git root in parallel for all workspace folders
-    const roots = await Promise.all(workspaceFolders.map(async (folder) => {
-      try {
-        return (await runGit(['rev-parse', '--show-toplevel'], folder.uri.fsPath)).trim();
-      } catch (error) {
-        LogManager.error('Git repository root resolution failed', error);
-        return undefined;
-      }
-    }));
+    const fileFolders = workspaceFolders.filter((folder) => folder.uri.scheme === 'file');
+    if (fileFolders.length === 0) {
+      return [];
+    }
 
-    return [...new Set(roots.filter((root): root is string => Boolean(root)))];
+    // Try to find git root in parallel for all file-backed workspace folders
+    const roots = await Promise.all(
+      fileFolders.map(async (folder) => {
+        try {
+          const rawRoot = (
+            await runGit(['rev-parse', '--show-toplevel'], folder.uri.fsPath)
+          ).trim();
+          return rawRoot ? vscode.Uri.file(rawRoot).fsPath : undefined;
+        } catch (error) {
+          const gitError = error as GitCommandError;
+          // Exit code 128 is expected when a workspace folder is not a git repository
+          if (gitError.code !== 128) {
+            LogManager.error('Git repository root resolution failed', error);
+          }
+          return undefined;
+        }
+      })
+    );
+
+    return deduplicatePaths(roots.filter((root): root is string => Boolean(root)));
   }
 
   static resolveRepositoryRoot(
@@ -133,12 +362,11 @@ export class GitManager {
     if (preferredUri?.scheme === 'file') {
       const preferredPath = preferredUri.fsPath;
       const containingRoots = repositoryRoots
-        .filter((root) => (
-          preferredPath === root ||
-          preferredPath.startsWith(`${root}/`) ||
-          preferredPath.startsWith(`${root}\\`)
-        ))
-        .sort((left, right) => right.length - left.length);
+        .filter((root) => isSameOrInside(preferredPath, root))
+        .sort(
+          (left, right) =>
+            normalizePathForComparison(right).length - normalizePathForComparison(left).length
+        );
 
       if (containingRoots.length > 0) {
         return containingRoots[0];
@@ -153,9 +381,10 @@ export class GitManager {
    */
   static async isGitAvailable(): Promise<boolean> {
     try {
-      await execFileAsync('git', ['--version'], {
+      const gitExecutable = await this.resolveGitPath();
+      await execFileAsync(gitExecutable, ['--version'], {
         timeout: 5000,
-        maxBuffer: EXEC_MAX_BUFFER,
+        maxBuffer: GIT_VERSION_MAX_BUFFER,
       });
       return true;
     } catch {
@@ -181,66 +410,115 @@ export class GitManager {
     }
   }
 
-  private static resolveRepository(
+  static resolveRepository(
     git: GitApi,
     preferredUri?: vscode.Uri
   ): GitApiRepository | undefined {
-    if (preferredUri && git.getRepository) {
+    if (!preferredUri) {
+      return git.repositories.length === 1 ? git.repositories[0] : undefined;
+    }
+
+    if (git.getRepository) {
       const directMatch = git.getRepository(preferredUri);
       if (directMatch) {
         return directMatch;
       }
     }
 
-    const exactMatch = git.repositories.find(
-      (repository) => repository.rootUri.fsPath === preferredUri?.fsPath
+    const exactMatch = git.repositories.find((repository) =>
+      isSamePath(repository.rootUri.fsPath, preferredUri.fsPath)
     );
     if (exactMatch) {
       return exactMatch;
     }
 
-    const containingRepositories = git.repositories.filter((repository) => {
-      const root = repository.rootUri.fsPath;
-      const path = preferredUri?.fsPath;
-      return Boolean(path && (path === root || path.startsWith(`${root}/`)));
-    });
+    const containingRepositories = git.repositories.filter((repository) =>
+      isSameOrInside(preferredUri.fsPath, repository.rootUri.fsPath)
+    );
 
     if (containingRepositories.length > 0) {
       return containingRepositories.sort(
-        (left, right) => right.rootUri.fsPath.length - left.rootUri.fsPath.length
+        (left, right) =>
+          normalizePathForComparison(right.rootUri.fsPath).length -
+          normalizePathForComparison(left.rootUri.fsPath).length
       )[0];
     }
 
-    return git.repositories[0];
+    return undefined;
+  }
+
+  /**
+   * Check whether the repository has any staged changes before exclusion filtering.
+   */
+  async hasStagedChanges(signal?: AbortSignal): Promise<boolean> {
+    const output = await runGit(
+      [
+        '-c',
+        'color.ui=false',
+        '-c',
+        'core.quotepath=false',
+        'diff',
+        '--no-color',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--staged',
+        '--name-only',
+        '-z',
+      ],
+      this.cwd,
+      [0],
+      signal
+    );
+
+    return output.split('\0').some((entry) => entry.length > 0);
+  }
+
+  /**
+   * Check whether HEAD resolves to a commit. Returns false only on an unborn HEAD
+   * (git exit code 1); rethrows fatal git, filesystem, timeout, and abort errors.
+   */
+  async hasHead(signal?: AbortSignal): Promise<boolean> {
+    try {
+      await runGit(['rev-parse', '--verify', '--quiet', 'HEAD'], this.cwd, [0], signal);
+      return true;
+    } catch (error) {
+      if (!isAbortError(error) && (error as GitCommandError).code === 1) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   /**
    * Get a diff for the given scope ('staged' = staged changes only,
    * 'all' = all changes relative to HEAD including unstaged).
    * Paths matching excludePatterns (glob, e.g. `**\/package-lock.json`)
-   * are dropped from the diff before stats are computed.
+   * are pre-filtered via Git pathspecs and dropped from the diff before stats are computed.
    * Returns undefined when the resulting diff is empty;
    * throws when the git command fails so the caller can report the real error.
    */
   async getDiff(
     scope: 'staged' | 'all',
-    excludePatterns: string[] = []
+    excludePatterns: string[] = [],
+    signal?: AbortSignal
   ): Promise<GitDiff | undefined> {
-    const commonDiffArgs = ['diff', '--no-ext-diff', '--no-textconv'];
+    throwIfAborted(signal);
     let diffOutput: string;
 
     if (scope === 'staged') {
-      diffOutput = await runGit([...commonDiffArgs, '--staged'], this.cwd);
+      diffOutput = await this.getTrackedDiff('--staged', excludePatterns, signal);
     } else {
-      const hasHead = await this.hasHead();
+      const hasHead = await this.hasHead(signal);
       if (hasHead) {
-        diffOutput = await runGit([...commonDiffArgs, 'HEAD'], this.cwd);
-        const untrackedDiff = await this.getUntrackedDiff(excludePatterns);
+        diffOutput = await this.getTrackedDiff('HEAD', excludePatterns, signal);
+        const untrackedDiff = await this.getUntrackedDiff(excludePatterns, signal);
         if (untrackedDiff) {
-          diffOutput = [diffOutput.trimEnd(), untrackedDiff].filter(Boolean).join('\n');
+          diffOutput = [diffOutput.replace(/\n+$/, ''), untrackedDiff]
+            .filter(Boolean)
+            .join('\n');
         }
       } else {
-        diffOutput = await this.getUnbornRepositoryDiff(excludePatterns);
+        diffOutput = await this.getUnbornRepositoryDiff(excludePatterns, signal);
       }
     }
 
@@ -251,6 +529,9 @@ export class GitManager {
     }
 
     const stats = GitManager.computeStatsFromDiff(filtered);
+    if (stats.filesChanged === 0) {
+      return undefined;
+    }
 
     return {
       content: filtered,
@@ -266,11 +547,16 @@ export class GitManager {
     let filesChanged = 0;
     let insertions = 0;
     let deletions = 0;
+    let inHunk = false;
 
-    for (const line of diff.split('\n')) {
+    for (const rawLine of diff.split('\n')) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
       if (line.startsWith('diff --git ')) {
         filesChanged++;
-      } else if (line.startsWith('+++') || line.startsWith('---')) {
+        inHunk = false;
+      } else if (line.startsWith('@@ ')) {
+        inHunk = true;
+      } else if (!inHunk) {
         continue;
       } else if (line.startsWith('+')) {
         insertions++;
@@ -285,91 +571,266 @@ export class GitManager {
   /**
    * Get recent commits for context
    */
-  async getRecentCommits(count: number): Promise<string[]> {
+  async getRecentCommits(count: number, signal?: AbortSignal): Promise<string[]> {
     const safeCount = sanitizeRecentCommitsCount(count);
     if (safeCount === 0) {
       return [];
     }
 
+    throwIfAborted(signal);
+
     try {
+      if (!(await this.hasHead(signal))) {
+        return [];
+      }
+
       const stdout = await runGit(
-        ['log', '--oneline', '-n', String(safeCount)],
-        this.cwd
+        [
+          '-c',
+          'color.ui=false',
+          'log',
+          '--no-color',
+          '--no-decorate',
+          '--format=%h %s',
+          '-n',
+          String(safeCount),
+        ],
+        this.cwd,
+        [0],
+        signal
       );
 
       return stdout
-        .trim()
         .split('\n')
+        .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
         .filter((line) => line.length > 0);
     } catch (error) {
+      if (signal?.aborted || isAbortError(error)) {
+        throw error;
+      }
       LogManager.error('Recent Git commit lookup failed', error);
       return [];
     }
   }
 
-  private async hasHead(): Promise<boolean> {
-    try {
-      await runGit(['rev-parse', '--verify', 'HEAD'], this.cwd);
-      return true;
-    } catch {
-      return false;
+  private async getTrackedDiff(
+    diffTarget: '--staged' | 'HEAD',
+    excludePatterns: string[],
+    signal?: AbortSignal
+  ): Promise<string> {
+    const baseDiffArgs = [
+      ...SAFE_GIT_DIFF_CONFIG_ARGS,
+      'diff',
+      ...SAFE_GIT_DIFF_FLAGS,
+      diffTarget,
+    ];
+
+    const hasActivePatterns = excludePatterns.some((pattern) => pattern.trim().length > 0);
+    if (!hasActivePatterns) {
+      return runGit([...baseDiffArgs, '--'], this.cwd, [0], signal);
     }
+
+    const statusOutput = await runGit(
+      [
+        '-c',
+        'color.ui=false',
+        '-c',
+        'core.quotepath=false',
+        'diff',
+        '--no-color',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--name-status',
+        '-z',
+        diffTarget,
+        '--',
+      ],
+      this.cwd,
+      [0],
+      signal
+    );
+
+    const entries = parseNameStatusZ(statusOutput);
+    if (entries.length === 0) {
+      return '';
+    }
+
+    const isExcluded = createGlobMatcher(excludePatterns);
+    const excludedPaths = new Set<string>();
+    const includedPaths = new Set<string>();
+
+    for (const entry of entries) {
+      if (entry.paths.some((filePath) => isExcluded(filePath))) {
+        for (const filePath of entry.paths) {
+          excludedPaths.add(filePath);
+        }
+      } else {
+        for (const filePath of entry.paths) {
+          includedPaths.add(filePath);
+        }
+      }
+    }
+
+    if (includedPaths.size === 0) {
+      return '';
+    }
+
+    if (excludedPaths.size === 0) {
+      return runGit([...baseDiffArgs, '--'], this.cwd, [0], signal);
+    }
+
+    const excludePathspecs = [...excludedPaths].map(
+      (filePath) => `:(literal,exclude)${filePath}`
+    );
+    if (fitsPathspecBudget(excludePathspecs)) {
+      return runGit([...baseDiffArgs, '--', '.', ...excludePathspecs], this.cwd, [0], signal);
+    }
+
+    const includePathspecs = [...includedPaths].map((filePath) => `:(literal)${filePath}`);
+    if (fitsPathspecBudget(includePathspecs)) {
+      return runGit([...baseDiffArgs, '--', ...includePathspecs], this.cwd, [0], signal);
+    }
+
+    const budgetedExcludes = sliceToPathspecBudget(excludePathspecs);
+    return runGit(
+      budgetedExcludes.length > 0
+        ? [...baseDiffArgs, '--', '.', ...budgetedExcludes]
+        : [...baseDiffArgs, '--'],
+      this.cwd,
+      [0],
+      signal
+    );
   }
 
-  private async getUntrackedDiff(excludePatterns: string[]): Promise<string> {
+  private async getUntrackedDiff(
+    excludePatterns: string[],
+    signal?: AbortSignal
+  ): Promise<string> {
     const output = await runGit(
-      ['ls-files', '--others', '--exclude-standard', '-z'],
-      this.cwd
+      ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'],
+      this.cwd,
+      [0],
+      signal
     );
-    return this.getPathsAsNewFileDiff(output, excludePatterns);
+    return this.getPathsAsNewFileDiff(output, excludePatterns, signal);
   }
 
-  private async getUnbornRepositoryDiff(excludePatterns: string[]): Promise<string> {
+  private async getUnbornRepositoryDiff(
+    excludePatterns: string[],
+    signal?: AbortSignal
+  ): Promise<string> {
     const output = await runGit(
-      ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
-      this.cwd
+      [
+        '-c',
+        'core.quotepath=false',
+        'ls-files',
+        '--cached',
+        '--others',
+        '--exclude-standard',
+        '-z',
+      ],
+      this.cwd,
+      [0],
+      signal
     );
-    return this.getPathsAsNewFileDiff(output, excludePatterns);
+    return this.getPathsAsNewFileDiff(output, excludePatterns, signal);
   }
 
   private async getPathsAsNewFileDiff(
     nulSeparatedPaths: string,
-    excludePatterns: string[]
+    excludePatterns: string[],
+    signal?: AbortSignal
   ): Promise<string> {
-    const paths = nulSeparatedPaths
+    throwIfAborted(signal);
+    const isExcluded = createGlobMatcher(excludePatterns);
+
+    const eligiblePaths = nulSeparatedPaths
       .split('\0')
       .filter(Boolean)
-      .filter((path) => !excludePatterns.some((pattern) => matchesGlob(pattern, path)));
+      .filter((filePath) => !isExcluded(filePath));
+
+    let skippedByFileCount = 0;
+    let skippedOversized = 0;
+    let skippedByTotalCap = 0;
+    let totalDiffBytes = 0;
+
+    const paths = eligiblePaths.length > MAX_UNTRACKED_FILES
+      ? ((skippedByFileCount = eligiblePaths.length - MAX_UNTRACKED_FILES),
+        eligiblePaths.slice(0, MAX_UNTRACKED_FILES))
+      : eligiblePaths;
+
+    const rootUri = vscode.Uri.file(this.cwd);
 
     const sections = await mapWithConcurrency(
       paths,
       UNTRACKED_DIFF_CONCURRENCY,
-      async (path) => {
+      async (filePath) => {
+        throwIfAborted(signal);
+
+        if (totalDiffBytes >= MAX_UNTRACKED_TOTAL_DIFF_BYTES) {
+          skippedByTotalCap++;
+          return '';
+        }
+
+        let stat: vscode.FileStat;
         try {
-          await vscode.workspace.fs.stat(
-            vscode.Uri.joinPath(vscode.Uri.file(this.cwd), ...path.split('/'))
+          stat = await vscode.workspace.fs.stat(
+            vscode.Uri.joinPath(rootUri, ...filePath.split('/'))
           );
         } catch {
           return '';
         }
 
-        return runGit(
+        const isDirectory = (stat.type & vscode.FileType.Directory) !== 0;
+        const isSupportedFile =
+          (stat.type & (vscode.FileType.File | vscode.FileType.SymbolicLink)) !== 0;
+        if (isDirectory || !isSupportedFile) {
+          return '';
+        }
+
+        if (stat.size > MAX_UNTRACKED_FILE_BYTES) {
+          skippedOversized++;
+          return '';
+        }
+
+        const diffTarget = filePath === '-' ? './-' : filePath;
+        const section = await runGit(
           [
+            ...SAFE_GIT_DIFF_CONFIG_ARGS,
             'diff',
+            ...SAFE_GIT_DIFF_FLAGS,
             '--no-index',
-            '--no-ext-diff',
-            '--no-textconv',
             '--',
             '/dev/null',
-            path,
+            diffTarget,
           ],
           this.cwd,
-          [0, 1]
+          [0, 1],
+          signal
         );
-      }
+
+        const sectionBytes = Buffer.byteLength(section, 'utf8');
+        if (totalDiffBytes + sectionBytes > MAX_UNTRACKED_TOTAL_DIFF_BYTES) {
+          skippedByTotalCap++;
+          return '';
+        }
+        totalDiffBytes += sectionBytes;
+
+        return section;
+      },
+      signal
     );
 
-    return sections.filter(Boolean).join('\n').trimEnd();
+    if (skippedOversized > 0 || skippedByFileCount > 0 || skippedByTotalCap > 0) {
+      LogManager.info(
+        `Skipped untracked files due to diff limits (oversized: ${skippedOversized}, fileCountCap: ${skippedByFileCount}, totalSizeCap: ${skippedByTotalCap})`
+      );
+    }
+
+    return sections
+      .filter(Boolean)
+      .join('\n')
+      .replace(/\n+$/, '');
   }
 
   /**
@@ -389,9 +850,11 @@ export class GitManager {
         return false;
       }
 
-      // Resolve the repository matching the diffed cwd
-      // (resolveRepository falls back to the first repository)
-      const repo = GitManager.resolveRepository(git, vscode.Uri.file(this.cwd))!;
+      const repo = GitManager.resolveRepository(git, vscode.Uri.file(this.cwd));
+      if (!repo) {
+        LogManager.error('No matching Git repository is available for the target path');
+        return false;
+      }
 
       if (!repo.inputBox) {
         LogManager.error('The target Git SCM input is unavailable');

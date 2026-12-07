@@ -1,30 +1,146 @@
 import * as vscode from 'vscode';
-import { ConfigManager } from './config';
+import { ConfigManager, resolveConfigTarget } from './config';
 import { LLMManager } from './llm';
 import { CommitStyle } from './types';
 import { LogManager } from './logger';
 import { NotificationManager } from './notifications';
 
 export const EXTENSION_SETTINGS_QUERY = '@ext:m1n.vscode-llm-api-git-commit-generator';
+const COPILOT_EXTENSION_ID = 'GitHub.copilot';
+const COPILOT_MARKETPLACE_URL =
+  'https://marketplace.visualstudio.com/items?itemName=GitHub.copilot';
+const ISSUE_REPORT_URL =
+  'https://github.com/M1n-74316D65/vscode-git-commit-generator/issues/new';
+
+export interface IssueReportMetadata {
+  extensionVersion: string;
+  vscodeVersion: string;
+  os: string;
+  commitStyle: CommitStyle;
+  commitLanguage: string;
+}
+
+function formatMessage(template: string, ...args: string[]): string {
+  return args.reduce(
+    (text, value, index) => text.replace(`{${index}}`, () => value),
+    template
+  );
+}
+
+export function formatIssueMetadataSummary(metadata: IssueReportMetadata): string {
+  return [
+    `Extension version: ${metadata.extensionVersion}`,
+    `VS Code version: ${metadata.vscodeVersion}`,
+    `OS: ${metadata.os}`,
+    `Commit style: ${metadata.commitStyle}`,
+    `Commit language: ${metadata.commitLanguage}`,
+  ].join('\n');
+}
+
+export function buildIssueReportUrl(metadata: IssueReportMetadata): string {
+  const issueBody = [
+    '### Description',
+    '<!-- Describe the bug or feature request here -->',
+    '',
+    '### Environment',
+    formatIssueMetadataSummary(metadata),
+  ].join('\n');
+
+  return `${ISSUE_REPORT_URL}?body=${encodeURIComponent(issueBody)}`;
+}
 
 // Warn that no language models are available and offer follow-up actions
 async function showNoModelsWarning(): Promise<void> {
   const translation = ConfigManager.getTranslation();
-  const result = await vscode.window.showWarningMessage(
-    translation.messages.noModelsWithCopilot,
-    translation.messages.installCopilot,
-    translation.messages.openSettings
-  );
+  await NotificationManager.showWarning(translation.messages.noModelsWithCopilot, [
+    {
+      label: translation.messages.installCopilot,
+      action: async () => {
+        try {
+          await vscode.commands.executeCommand('extension.open', COPILOT_EXTENSION_ID);
+        } catch {
+          await vscode.env.openExternal(vscode.Uri.parse(COPILOT_MARKETPLACE_URL));
+        }
+      },
+    },
+    {
+      label: translation.messages.openSettings,
+      action: () =>
+        vscode.commands.executeCommand(
+          'workbench.action.openSettings',
+          EXTENSION_SETTINGS_QUERY
+        ),
+    },
+  ]);
+}
 
-  if (result === translation.messages.installCopilot) {
-    await vscode.commands.executeCommand(
-      'vscode.open',
-      vscode.Uri.parse('vscode:extension/GitHub.copilot')
+async function promptModelSelection(
+  models: readonly vscode.LanguageModelChat[]
+): Promise<void> {
+  const translation = ConfigManager.getTranslation();
+  const activeModelId = ConfigManager.getModelId();
+
+  const modelItems = models.map((model) => {
+    const tokenLabel = formatMessage(
+      translation.labels.inputTokens,
+      model.maxInputTokens.toLocaleString(vscode.env.language)
     );
-  } else if (result === translation.messages.openSettings) {
-    await vscode.commands.executeCommand(
-      'workbench.action.openSettings',
-      EXTENSION_SETTINGS_QUERY
+    const isActive = activeModelId !== undefined && model.id === activeModelId;
+
+    return {
+      label: model.name,
+      description: `${model.vendor} · ${model.family}`,
+      detail: isActive
+        ? `$(check) ${translation.labels.currentModel} · ${tokenLabel}`
+        : tokenLabel,
+      model,
+    };
+  });
+
+  const selected = await vscode.window.showQuickPick(modelItems, {
+    placeHolder: translation.messages.selectLanguageModel,
+    title: formatMessage(translation.messages.modelsAvailableTitle, String(models.length)),
+    ignoreFocusOut: true,
+    matchOnDescription: true,
+    matchOnDetail: true,
+  });
+
+  if (!selected) {
+    return;
+  }
+
+  const config = vscode.workspace.getConfiguration('gitCommitGenerator');
+  const target = resolveConfigTarget(config, 'modelFamily');
+  try {
+    if (ConfigManager.getConfig().modelFamily !== selected.model.family) {
+      await LLMManager.withModelFamilyUpdate(async () => {
+        await config.update('modelFamily', selected.model.family, target);
+      }, selected.model.family);
+    }
+    await ConfigManager.setModelId(selected.model.id);
+    LLMManager.clearModelCache();
+    LogManager.info(`Language model selected (${selected.model.vendor}:${selected.model.id})`);
+  } catch (error) {
+    void NotificationManager.showError(
+      translation.messages.configSaveFailed,
+      'Saving selected language model failed',
+      error
+    );
+  }
+}
+
+async function setUseGitmojis(newValue: boolean): Promise<void> {
+  const config = vscode.workspace.getConfiguration('gitCommitGenerator');
+  const target = resolveConfigTarget(config, 'useGitmojis');
+  try {
+    await config.update('useGitmojis', newValue, target);
+    LogManager.info(`Gitmojis ${newValue ? 'enabled' : 'disabled'}`);
+  } catch (error) {
+    const translation = ConfigManager.getTranslation();
+    void NotificationManager.showError(
+      translation.messages.configSaveFailed,
+      'Saving Gitmojis setting failed',
+      error
     );
   }
 }
@@ -32,47 +148,56 @@ async function showNoModelsWarning(): Promise<void> {
 // Style definitions with categories for QuickPick
 interface StyleDefinition {
   id: CommitStyle;
-  label: string;
   format: string;
-  category: string;
+  category: 'popular' | 'framework' | 'devops' | 'system' | 'specialized' | 'minimal';
 }
 
-const styles: StyleDefinition[] = [
+const styles: readonly StyleDefinition[] = [
   // Popular
-  { id: 'conventional', label: 'Conventional Commits', format: 'type: description', category: 'popular' },
-  { id: 'angular', label: 'Angular/Google', format: 'type(scope): description', category: 'popular' },
-  { id: 'atom', label: 'Atom Editor', format: ':emoji: description', category: 'popular' },
-  { id: 'eslint', label: 'ESLint', format: 'Tag: Description', category: 'popular' },
+  { id: 'conventional', format: 'type: description', category: 'popular' },
+  { id: 'angular', format: 'type(scope): description', category: 'popular' },
+  { id: 'atom', format: ':emoji: description', category: 'popular' },
+  { id: 'eslint', format: 'Tag: Description', category: 'popular' },
   // Framework
-  { id: 'ember', label: 'Ember.js', format: '[TAG] short description', category: 'framework' },
-  { id: 'graphql', label: 'GraphQL', format: 'description (type)', category: 'framework' },
-  { id: 'rails', label: 'Ruby on Rails', format: '[Tag] description', category: 'framework' },
-  { id: 'symfony', label: 'Symfony', format: '[Type] Description', category: 'framework' },
+  { id: 'ember', format: '[TAG] short description', category: 'framework' },
+  { id: 'graphql', format: 'description (type)', category: 'framework' },
+  { id: 'rails', format: '[Tag] description', category: 'framework' },
+  { id: 'symfony', format: '[Type] Description', category: 'framework' },
   // DevOps & Tools
-  { id: 'bitbucket', label: 'Bitbucket', format: 'JIRA-123: description', category: 'devops' },
-  { id: 'docker', label: 'Docker', format: 'scope: description', category: 'devops' },
-  { id: 'karma', label: 'Karma Runner', format: 'type(scope): description', category: 'devops' },
+  { id: 'bitbucket', format: 'JIRA-123: description', category: 'devops' },
+  { id: 'docker', format: 'scope: description', category: 'devops' },
+  { id: 'karma', format: 'type(scope): description', category: 'devops' },
   // System
-  { id: 'jquery', label: 'jQuery', format: 'Component: Short description', category: 'system' },
-  { id: 'linux', label: 'Linux Kernel', format: 'subsystem: description', category: 'system' },
+  { id: 'jquery', format: 'Component: Short description', category: 'system' },
+  { id: 'linux', format: 'subsystem: description', category: 'system' },
   // Specialized
-  { id: 'semantic', label: 'Semantic Versioning', format: 'type: description (closes #X)', category: 'specialized' },
+  { id: 'semantic', format: 'type: description (closes #X)', category: 'specialized' },
   // Minimal
-  { id: 'plain', label: 'Plain Simple', format: 'Description', category: 'minimal' },
+  { id: 'plain', format: 'Description', category: 'minimal' },
+];
+
+const CATEGORY_ORDER: readonly StyleDefinition['category'][] = [
+  'popular',
+  'framework',
+  'devops',
+  'system',
+  'specialized',
+  'minimal',
 ];
 
 // Group styles by category
-function groupStylesByCategory(styles: StyleDefinition[]): Map<string, StyleDefinition[]> {
-  const grouped = new Map<string, StyleDefinition[]>();
-  const categoryOrder = ['popular', 'framework', 'devops', 'system', 'specialized', 'minimal'];
-  
-  categoryOrder.forEach(cat => {
-    const categoryStyles = styles.filter(s => s.category === cat);
+function groupStylesByCategory(
+  allStyles: readonly StyleDefinition[]
+): Map<StyleDefinition['category'], StyleDefinition[]> {
+  const grouped = new Map<StyleDefinition['category'], StyleDefinition[]>();
+
+  for (const category of CATEGORY_ORDER) {
+    const categoryStyles = allStyles.filter((style) => style.category === category);
     if (categoryStyles.length > 0) {
-      grouped.set(cat, categoryStyles);
+      grouped.set(category, categoryStyles);
     }
-  });
-  
+  }
+
   return grouped;
 }
 
@@ -82,52 +207,19 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
     'git-commit-generator.selectModel',
     async () => {
       const translation = ConfigManager.getTranslation();
-      const config = vscode.workspace.getConfiguration('gitCommitGenerator');
-      
+      let allModels: vscode.LanguageModelChat[] | undefined;
+
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
           title: translation.messages.fetchingModels,
-          cancellable: false
+          cancellable: false,
         },
-        async (progress) => {
+        async () => {
           try {
-            // Get all available models
-            const allModels = await vscode.lm.selectChatModels({});
-            
-            if (allModels.length === 0) {
-              await showNoModelsWarning();
-              return;
-            }
-
-            progress.report({ increment: 50, message: translation.messages.buildingModelList });
-
-            // Map models to QuickPick items
-            const modelItems = allModels.map(model => ({
-              label: model.name,
-              description: `${model.vendor} · ${model.family}`,
-              detail: `${model.maxInputTokens.toLocaleString()} input tokens`,
-              model: model
-            }));
-
-            progress.report({ increment: 50, message: translation.messages.showingModelSelection });
-
-            const selected = await vscode.window.showQuickPick(modelItems, {
-              placeHolder: translation.messages.selectLanguageModel,
-              title: translation.messages.modelsAvailableTitle.replace('{0}', String(allModels.length)),
-              ignoreFocusOut: true,
-              matchOnDescription: true,
-              matchOnDetail: true
-            });
-
-            if (selected) {
-              await config.update('modelFamily', selected.model.family, true);
-              await ConfigManager.setModelId(selected.model.id);
-              LLMManager.clearModelCache();
-              LogManager.info(`Language model selected (${selected.model.vendor}:${selected.model.id})`);
-            }
+            allModels = await vscode.lm.selectChatModels({});
           } catch (error) {
-            NotificationManager.showError(
+            void NotificationManager.showError(
               translation.messages.errorFetchingModels,
               'Fetching available language models failed',
               error
@@ -135,6 +227,17 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
           }
         }
       );
+
+      if (!allModels) {
+        return;
+      }
+
+      if (allModels.length === 0) {
+        await showNoModelsWarning();
+        return;
+      }
+
+      await promptModelSelection(allModels);
     }
   );
 
@@ -157,29 +260,24 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
       // Clear the cache once to force a fresh model fetch
       LLMManager.clearModelCache();
 
-      let refreshed = false;
+      let models: vscode.LanguageModelChat[] | undefined;
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
           title: translation.messages.refreshingModels,
-          cancellable: false
+          cancellable: false,
         },
         async () => {
           try {
-            const models = await vscode.lm.selectChatModels({});
+            models = await vscode.lm.selectChatModels({});
 
-            if (models.length === 0) {
-              await showNoModelsWarning();
-              return;
+            if (models.length > 0) {
+              // Populate the cache with the freshly fetched models
+              LLMManager.cacheModels(models);
+              LogManager.info('Available language models refreshed');
             }
-
-            // Populate the cache with the freshly fetched models
-            LLMManager.cacheModels(models);
-            refreshed = true;
-
-            LogManager.info('Available language models refreshed');
           } catch (error) {
-            NotificationManager.showError(
+            void NotificationManager.showError(
               translation.messages.errorRefreshingModels,
               'Refreshing available language models failed',
               error
@@ -188,10 +286,17 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
         }
       );
 
-      // Open the model selector after a successful refresh
-      if (refreshed) {
-        await vscode.commands.executeCommand('git-commit-generator.selectModel');
+      if (!models) {
+        return;
       }
+
+      if (models.length === 0) {
+        await showNoModelsWarning();
+        return;
+      }
+
+      // Open the model selector directly with the freshly fetched models
+      await promptModelSelection(models);
     }
   );
 
@@ -200,64 +305,112 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
     'git-commit-generator.selectStyle',
     async () => {
       const config = vscode.workspace.getConfiguration('gitCommitGenerator');
-      const currentStyle = config.get<string>('style', 'conventional') as CommitStyle;
+      const currentStyle = ConfigManager.getConfig().style;
       const translation = ConfigManager.getTranslation();
-      
+
       const groupedStyles = groupStylesByCategory(styles);
-      const categoryNames: Record<string, string> = {
-        popular: translation.categories.popular,
-        framework: translation.categories.framework,
-        devops: translation.categories.devops,
-        system: translation.categories.system,
-        specialized: translation.categories.specialized,
-        minimal: translation.categories.minimal,
-      };
-      
       const quickPickItems: (vscode.QuickPickItem & { styleId?: CommitStyle })[] = [];
-      
+
       groupedStyles.forEach((categoryStyles, categoryKey) => {
-        // Add category header
         quickPickItems.push({
-          label: categoryNames[categoryKey] || categoryKey,
-          kind: vscode.QuickPickItemKind.Separator
+          label: translation.categories[categoryKey],
+          kind: vscode.QuickPickItemKind.Separator,
         });
-        
-        // Add styles in this category
-        categoryStyles.forEach(style => {
+
+        for (const style of categoryStyles) {
+          const styleLabel = translation.styles[style.id];
           quickPickItems.push({
-            label: style.label,
+            label: styleLabel,
             description: style.format,
-            detail: style.id === currentStyle ? `$(check) ${translation.messages.currentStyle.replace('{0}', style.label)}` : '',
-            styleId: style.id
+            detail:
+              style.id === currentStyle
+                ? `$(check) ${formatMessage(translation.messages.currentStyle, styleLabel)}`
+                : '',
+            styleId: style.id,
           });
-        });
+        }
       });
-      
+
       const selected = await vscode.window.showQuickPick(quickPickItems, {
         placeHolder: translation.messages.selectStyle,
         title: translation.messages.selectStyleTitle,
         ignoreFocusOut: true,
-        matchOnDescription: true
+        matchOnDescription: true,
       });
-      
-      if (selected?.styleId) {
-        await config.update('style', selected.styleId, true);
+
+      if (!selected?.styleId) {
+        return;
+      }
+
+      const target = resolveConfigTarget(config, 'style');
+      try {
+        await config.update('style', selected.styleId, target);
         LogManager.info(`Commit style selected (${selected.styleId})`);
+      } catch (error) {
+        void NotificationManager.showError(
+          translation.messages.configSaveFailed,
+          'Saving commit style failed',
+          error
+        );
       }
     }
   );
 
-  // Command to toggle gitmojis
+  // Command to toggle gitmojis (Command Palette & keybindings)
   const toggleGitmojisDisposable = vscode.commands.registerCommand(
     'git-commit-generator.toggleGitmojis',
     async () => {
-      const config = vscode.workspace.getConfiguration('gitCommitGenerator');
-      const currentValue = config.get<boolean>('useGitmojis', true);
+      const currentValue = ConfigManager.getConfig().useGitmojis;
+      await setUseGitmojis(!currentValue);
+    }
+  );
+
+  // Explicit enable/disable gitmoji commands for SCM overflow menu state
+  const enableGitmojisDisposable = vscode.commands.registerCommand(
+    'git-commit-generator.enableGitmojis',
+    async () => {
+      await setUseGitmojis(true);
+    }
+  );
+
+  const disableGitmojisDisposable = vscode.commands.registerCommand(
+    'git-commit-generator.disableGitmojis',
+    async () => {
+      await setUseGitmojis(false);
+    }
+  );
+
+  // Command to report an issue or request a feature with non-sensitive metadata preview
+  const reportIssueDisposable = vscode.commands.registerCommand(
+    'git-commit-generator.reportIssue',
+    async () => {
       const translation = ConfigManager.getTranslation();
-      
-      const newValue = !currentValue;
-      await config.update('useGitmojis', newValue, true);
-      LogManager.info(`Gitmojis ${newValue ? 'enabled' : 'disabled'}`);
+      const config = ConfigManager.getConfig();
+      const rawVersion = (context.extension.packageJSON as { version?: unknown } | undefined)
+        ?.version;
+      const extensionVersion =
+        typeof rawVersion === 'string' && rawVersion.trim().length > 0
+          ? rawVersion.trim()
+          : 'unknown';
+
+      const metadata: IssueReportMetadata = {
+        extensionVersion,
+        vscodeVersion: vscode.version,
+        os: process.platform,
+        commitStyle: config.style,
+        commitLanguage: config.language,
+      };
+
+      const metadataSummary = formatIssueMetadataSummary(metadata);
+      const selection = await vscode.window.showInformationMessage(
+        formatMessage(translation.messages.reportIssuePreview, metadataSummary),
+        { modal: true },
+        translation.messages.reportIssueOpen
+      );
+
+      if (selection === translation.messages.reportIssueOpen) {
+        await vscode.env.openExternal(vscode.Uri.parse(buildIssueReportUrl(metadata)));
+      }
     }
   );
 
@@ -266,6 +419,9 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
     openSettingsDisposable,
     refreshModelsDisposable,
     selectStyleDisposable,
-    toggleGitmojisDisposable
+    toggleGitmojisDisposable,
+    enableGitmojisDisposable,
+    disableGitmojisDisposable,
+    reportIssueDisposable
   );
 }

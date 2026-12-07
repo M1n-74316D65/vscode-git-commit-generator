@@ -5,12 +5,47 @@ All notable changes to the Git Commit Message Generator extension will be docume
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Add `Git Commit: Report Issue / Request Feature` in the Command Palette and SCM overflow menu with a minimal non-sensitive metadata preview before opening GitHub Issues.
+- Add explicit `Enable Gitmojis` and `Disable Gitmojis` actions to the SCM overflow menu reflecting the current `gitCommitGenerator.useGitmojis` setting while keeping `Toggle Gitmojis` in the Command Palette.
+- Add `bun run verify:vsix` and replace POSIX `unzip` calls with a cross-platform pure-Node ZIP verifier.
+- Add `resource` scope to all `gitCommitGenerator.*` settings so multi-root workspaces can configure per-folder overrides.
+
+### Changed
+
+- Derive extension UI language from `vscode.env.language` independently of `gitCommitGenerator.language` (commit message language).
+- Remove `gitOpenRepositoryCount > 0` command gating so global configuration commands remain enabled without an open Git repository and generation commands can use the `git rev-parse` fallback.
+- Output versioned VSIX packages (`artifacts/vsix/vscode-llm-api-git-commit-generator-<version>.vsix`) using the pinned local `vsce` binary and cross-platform `clean` and VS Code build tasks.
+- Gate `.github/workflows/publish.yml` behind the VS Code `1.90.0` and `stable` test matrix, default manual `workflow_dispatch` runs to dry-run (`publish: false`), and publish via the pinned local `vsce` binary.
+- Harmonize commit style names (`Rails`, `Karma`, `Semantic`, `Plain`) and provider-neutral Language Model wording across UI, prompts, and documentation.
+
+### Fixed
+
+- Register commands immediately during activation without blocking on legacy migrations or Git availability checks, and reset cached models and logger state on disposal/deactivation.
+- Route all user notifications through `NotificationManager` with deduplication and safe rejection cleanup, open `git.path` when Git is unavailable, close progress notifications before model pickers, avoid double-fetching models on refresh, and offer a clipboard fallback when the SCM input box cannot be updated.
+- Run Git diff and history commands inside cancellable progress with `AbortSignal` propagation, run repository selection before acquiring the single-flight lock, and stop `auto` scope from silently switching to unstaged changes when all staged files match `excludeFiles`.
+- Prevent headerless or empty diff slices during prompt compression, cap streamed responses, handle retryable errors/rate limits and `NotFound` cache invalidation cleanly, honor `useGitmojis` and `includeBody` across all 15 commit styles, and normalize CRLF, fenced blocks, and paired outer quotes when parsing commit messages.
+- Resolve the Git executable path from the `vscode.git` API, fix Windows/symlink repository matching, distinguish unborn repositories from fatal Git errors, and fix diff stat counting for hunk lines beginning with `+++` or `---`.
+- Remove the invalid `toggled` property from `contributes.menus['scm/title']`.
+- Check actual PR and commit diffs in CI's `git diff --check` step, add least-privilege `contents: read` workflow permissions, and enable `mocha.failZero: true` in `.vscode-test.js`.
+
+### Security
+
+- Prevent `excludeFiles` bypasses from Git path quoting (`core.quotepath`), ANSI color output, custom diff prefixes, and external diff drivers, and pre-filter excluded paths via Git pathspecs with size/file caps for untracked and unborn repository diffs.
+- Replace regex-based glob matching in `src/glob.ts` with a deterministic iterative DP matcher to eliminate ReDoS risk.
+- Wrap untrusted repository diffs and commit history in per-request random nonce delimiters to strengthen prompt-injection isolation.
+- Validate settings and translation lookups at runtime using `Object.hasOwn`, and sanitize/allowlist error codes and messages written to the Output Channel.
+
 ## [1.3.1] - 2026-08-11
 
 ### Changed
 
 - Remove dead code: unused diff-stat parser, unreachable SCM repository fallbacks, and a warning-only diff-size check superseded by token-based prompt compression.
 - Deduplicate the no-language-models warning, retryable-error matching, and the extension settings query constant.
+- Restore automated Visual Studio Marketplace publishing from the release workflow on `v*` version tags.
 
 ## [1.3.0] - 2026-07-30
 
@@ -133,32 +168,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Respects user permissions and LLM consent
 - Secure model selection and caching
 
-## [0.9.0] - 2024-XX-XX (Beta)
+## [0.9.0] - 2026-03-28 (Beta)
 
 ### Added
 - Beta release for testing
 - Core generation functionality
 - Basic configuration options
 - Status bar integration
-
----
-
-## Release Notes Template
-
-### Added
-- New features
-
-### Changed
-- Changes in existing functionality
-
-### Deprecated
-- Soon-to-be removed features
-
-### Removed
-- Now removed features
-
-### Fixed
-- Bug fixes
-
-### Security
-- Security improvements

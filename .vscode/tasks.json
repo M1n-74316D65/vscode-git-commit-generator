@@ -3,9 +3,9 @@
   "tasks": [
     {
       "type": "shell",
-      "label": "npm: compile",
-      "command": "./node_modules/.bin/tsc",
-      "args": ["--project", "."],
+      "label": "bun: compile",
+      "command": "bun",
+      "args": ["run", "compile"],
       "group": {
         "kind": "build",
         "isDefault": true

@@ -51,27 +51,23 @@
         "command": "git-commit-generator.generate",
         "title": "%commands.generate%",
         "category": "%commands.category%",
-        "icon": "$(sparkle)",
-        "enablement": "gitOpenRepositoryCount > 0"
+        "icon": "$(sparkle)"
       },
       {
         "command": "git-commit-generator.generateStaged",
         "title": "%commands.generateStaged%",
-        "category": "%commands.category%",
-        "enablement": "gitOpenRepositoryCount > 0"
+        "category": "%commands.category%"
       },
       {
         "command": "git-commit-generator.generateAll",
         "title": "%commands.generateAll%",
-        "category": "%commands.category%",
-        "enablement": "gitOpenRepositoryCount > 0"
+        "category": "%commands.category%"
       },
       {
         "command": "git-commit-generator.selectModel",
         "title": "%commands.selectModel%",
         "category": "%commands.category%",
-        "icon": "$(cloud)",
-        "enablement": "gitOpenRepositoryCount > 0"
+        "icon": "$(cloud)"
       },
       {
         "command": "git-commit-generator.openSettings",
@@ -87,19 +83,32 @@
         "command": "git-commit-generator.selectStyle",
         "title": "%commands.selectStyle%",
         "category": "%commands.category%",
-        "icon": "$(symbol-color)",
-        "enablement": "gitOpenRepositoryCount > 0"
+        "icon": "$(symbol-color)"
       },
       {
         "command": "git-commit-generator.toggleGitmojis",
         "title": "%commands.toggleGitmojis%",
         "category": "%commands.category%",
-        "icon": "$(symbol-enum)",
-        "enablement": "gitOpenRepositoryCount > 0"
+        "icon": "$(symbol-enum)"
+      },
+      {
+        "command": "git-commit-generator.enableGitmojis",
+        "title": "%commands.enableGitmojis%",
+        "category": "%commands.category%"
+      },
+      {
+        "command": "git-commit-generator.disableGitmojis",
+        "title": "%commands.disableGitmojis%",
+        "category": "%commands.category%"
       },
       {
         "command": "git-commit-generator.showLogs",
         "title": "%commands.showLogs%",
+        "category": "%commands.category%"
+      },
+      {
+        "command": "git-commit-generator.reportIssue",
+        "title": "%commands.reportIssue%",
         "category": "%commands.category%"
       }
     ],
@@ -131,32 +140,29 @@
           "when": "scmProvider == git"
         },
         {
-          "command": "git-commit-generator.toggleGitmojis",
+          "command": "git-commit-generator.enableGitmojis",
           "group": "2_configuration@3",
-          "when": "scmProvider == git",
-          "toggled": "config.gitCommitGenerator.useGitmojis"
+          "when": "scmProvider == git && !config.gitCommitGenerator.useGitmojis"
+        },
+        {
+          "command": "git-commit-generator.disableGitmojis",
+          "group": "2_configuration@3",
+          "when": "scmProvider == git && config.gitCommitGenerator.useGitmojis"
+        },
+        {
+          "command": "git-commit-generator.reportIssue",
+          "group": "3_support@2",
+          "when": "scmProvider == git"
         }
       ],
       "commandPalette": [
         {
-          "command": "git-commit-generator.generate",
-          "when": "gitOpenRepositoryCount > 0"
+          "command": "git-commit-generator.enableGitmojis",
+          "when": "false"
         },
         {
-          "command": "git-commit-generator.generateStaged",
-          "when": "gitOpenRepositoryCount > 0"
-        },
-        {
-          "command": "git-commit-generator.generateAll",
-          "when": "gitOpenRepositoryCount > 0"
-        },
-        {
-          "command": "git-commit-generator.selectStyle",
-          "when": "gitOpenRepositoryCount > 0"
-        },
-        {
-          "command": "git-commit-generator.toggleGitmojis",
-          "when": "gitOpenRepositoryCount > 0"
+          "command": "git-commit-generator.disableGitmojis",
+          "when": "false"
         }
       ]
     },
@@ -165,6 +171,7 @@
       "properties": {
         "gitCommitGenerator.language": {
           "type": "string",
+          "scope": "resource",
           "default": "auto",
           "enum": [
             "auto",
@@ -190,6 +197,7 @@
         },
         "gitCommitGenerator.style": {
           "type": "string",
+          "scope": "resource",
           "default": "conventional",
           "enum": [
             "conventional",
@@ -229,16 +237,19 @@
         },
         "gitCommitGenerator.useGitmojis": {
           "type": "boolean",
+          "scope": "resource",
           "default": true,
           "description": "%configuration.useGitmojis%"
         },
         "gitCommitGenerator.includeBody": {
           "type": "boolean",
+          "scope": "resource",
           "default": true,
           "description": "%configuration.includeBody%"
         },
         "gitCommitGenerator.bodyThreshold": {
           "type": "number",
+          "scope": "resource",
           "default": 5,
           "minimum": 1,
           "maximum": 50,
@@ -246,6 +257,7 @@
         },
         "gitCommitGenerator.recentCommitsCount": {
           "type": "number",
+          "scope": "resource",
           "default": 10,
           "minimum": 0,
           "maximum": 50,
@@ -253,6 +265,7 @@
         },
         "gitCommitGenerator.excludeFiles": {
           "type": "array",
+          "scope": "resource",
           "default": [
             "**/package-lock.json",
             "**/.env*"
@@ -264,6 +277,7 @@
         },
         "gitCommitGenerator.modelFamily": {
           "type": "string",
+          "scope": "resource",
           "default": "gpt-4o",
           "description": "%configuration.modelFamily%"
         }
@@ -271,13 +285,14 @@
     }
   },
   "scripts": {
-    "clean": "rm -rf out",
+    "clean": "node -e \"require('node:fs').rmSync('out', { recursive: true, force: true })\"",
     "vscode:prepublish": "bun run compile",
     "compile": "bun run clean && tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "bun run compile",
     "test": "vscode-test",
-    "package:vsix": "bun scripts/package-vsix.mjs"
+    "package:vsix": "bun scripts/package-vsix.mjs",
+    "verify:vsix": "bun scripts/verify-vsix.mjs"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

@@ -21,7 +21,7 @@ Generate Git commit messages from repository changes in VS Code. The extension u
 ## Requirements
 
 - VS Code 1.90.0 or later.
-- An enabled GitHub Copilot extension with language model access.
+- An enabled VS Code Language Model provider (such as GitHub Copilot) with language model access.
 - A trusted, file-system-backed Git repository in the workspace.
 
 ## Install
@@ -56,10 +56,15 @@ Open the Command Palette with `Ctrl+Shift+P` or `Cmd+Shift+P`.
 | `Git Commit: Refresh Available Models` | Refresh the available model list. |
 | `Git Commit: Open Settings` | Open the extension settings. |
 | `Git Commit: Show Logs` | Open the Git Commit Generator output channel. |
+| `Git Commit: Report Issue / Request Feature` | Preview minimal non-sensitive metadata (versions, OS, style, language) and open a prefilled GitHub issue. |
+
+Configuration and support commands work globally from the Command Palette without
+requiring an open Git repository.
 
 The Source Control title bar keeps the generate action inline. Its overflow menu
-contains staged/all scopes, model selection, style selection, and the Gitmoji
-toggle.
+contains staged/all scopes, model selection, style selection, explicit
+**Enable Gitmojis** / **Disable Gitmojis** actions reflecting the current
+setting, and **Report Issue / Request Feature**.
 
 ## Commit Styles
 
@@ -71,19 +76,19 @@ toggle.
 | ESLint | `Feat: Add new rule` |
 | Ember.js | `[FEATURE] Add computed property` |
 | GraphQL | `Add user query (feat)` |
-| Ruby on Rails | `[FEATURE] Add authentication` |
+| Rails | `[FEATURE] Add authentication` |
 | Symfony | `[Feature] Add console command` |
 | Bitbucket | `JIRA-123: Add feature` |
 | Docker | `builder: fix cache` |
 | Karma | `feat(config): add env support` |
 | jQuery | `Core: Fix selector` |
 | Linux Kernel | `net: fix tcp bug` |
-| Semantic Versioning | `fix: resolve leak (closes #123)` |
+| Semantic | `fix: resolve leak (closes #123)` |
 | Plain | `Fix login redirect bug` |
 
 ## Settings
 
-Open Settings with `Ctrl+,` or `Cmd+,`. Search for `Git Commit Generator`.
+Open Settings with `Ctrl+,` or `Cmd+,`. Search for `Git Commit Generator`. All settings support per-folder overrides in multi-root workspaces.
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -142,12 +147,11 @@ Package and verify the release artifact:
 
 ```bash
 bun run package:vsix
-bun scripts/verify-vsix.mjs
+bun run verify:vsix
 ```
 
-The verified VSIX is written to `artifacts/vsix/git-commit-generator.vsix`.
-Version tags build the same artifact in CI. Upload that verified file manually to
-the Visual Studio Marketplace instead of packaging a second copy.
+The verified VSIX is written to `artifacts/vsix/vscode-llm-api-git-commit-generator-<version>.vsix`.
+Pushing a `v*` tag runs the CI test matrix (VS Code `1.90.0` and `stable`), verifies the tag matches `package.json`, packages and verifies the VSIX, publishes it to the Visual Studio Marketplace, and uploads the artifact. Manual `workflow_dispatch` runs build and verify the VSIX in dry-run mode unless the `publish` input is explicitly enabled.
 
 ## Known Limits
 
@@ -161,5 +165,6 @@ the Visual Studio Marketplace instead of packaging a second copy.
 
 ## Support
 
-- [Report an issue](https://github.com/M1n-74316D65/vscode-git-commit-generator/issues)
+- Run `Git Commit: Report Issue / Request Feature` in VS Code (from the Command Palette or Source Control overflow menu) to preview minimal non-sensitive metadata and open a prefilled issue
+- [Report an issue on GitHub](https://github.com/M1n-74316D65/vscode-git-commit-generator/issues)
 - [View the extension in the VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=m1n.vscode-llm-api-git-commit-generator)

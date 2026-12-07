@@ -9,26 +9,36 @@ export interface GitDiff {
   stats: GitDiffStats;
 }
 
-export type CommitStyle = 
-  | 'conventional'
-  | 'angular'
-  | 'atom'
-  | 'eslint'
-  | 'jquery'
-  | 'ember'
-  | 'linux'
-  | 'symfony'
-  | 'rails'
-  | 'graphql'
-  | 'docker'
-  | 'karma'
-  | 'semantic'
-  | 'plain'
-  | 'bitbucket';
+export const SUPPORTED_LANGUAGES = ['en', 'es', 'fr', 'de', 'it', 'pt', 'ja'] as const;
+export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
+
+export const COMMIT_STYLES = [
+  'conventional',
+  'angular',
+  'atom',
+  'eslint',
+  'jquery',
+  'ember',
+  'linux',
+  'symfony',
+  'rails',
+  'graphql',
+  'docker',
+  'karma',
+  'semantic',
+  'plain',
+  'bitbucket',
+] as const;
+export type CommitStyle = (typeof COMMIT_STYLES)[number];
+
+export const DEFAULT_EXCLUDE_FILES: readonly string[] = [
+  '**/package-lock.json',
+  '**/.env*',
+];
 
 export interface GenerationContext {
   diff: string;
-  language: string;
+  language: SupportedLanguage;
   style: CommitStyle;
   useGitmojis: boolean;
   recentCommits: string[];
@@ -42,7 +52,7 @@ export interface CommitMessage {
 }
 
 export interface ExtensionConfig {
-  language: 'auto' | 'en' | 'es' | 'fr' | 'de' | 'it' | 'pt' | 'ja';
+  language: SupportedLanguage;
   style: CommitStyle;
   useGitmojis: boolean;
   includeBody: boolean;

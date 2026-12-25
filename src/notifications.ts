@@ -11,12 +11,20 @@ export class NotificationManager {
   private static pendingErrors = new Set<string>();
   private static pendingWarnings = new Set<string>();
   private static pendingInfos = new Set<string>();
+  private static notifiedErrors = new WeakSet<object>();
 
   static showError(
     message: string,
     logMessage = 'Operation failed',
     error?: unknown
   ): Promise<void> {
+    if (typeof error === 'object' && error !== null) {
+      if (this.notifiedErrors.has(error)) {
+        return Promise.resolve();
+      }
+      this.notifiedErrors.add(error);
+    }
+
     LogManager.error(logMessage, error);
 
     const actions: NotificationAction[] = LogManager.isInitialized()
@@ -74,6 +82,7 @@ export class NotificationManager {
     this.pendingErrors.clear();
     this.pendingWarnings.clear();
     this.pendingInfos.clear();
+    this.notifiedErrors = new WeakSet<object>();
   }
 
   private static showDeduped(

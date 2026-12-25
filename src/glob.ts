@@ -39,7 +39,7 @@ export function normalizeGlobPattern(pattern: string): string {
  * `./` and `/` prefixes (preserving whitespace in filenames).
  */
 function normalizeGlobPath(filePath: string): string {
-  let normalized = filePath.replace(/\\/g, '/');
+  let normalized = filePath.replace(/\\/g, '/').replace(/\/+/g, '/');
 
   while (normalized.startsWith('./') || normalized.startsWith('/')) {
     normalized = normalized.startsWith('./') ? normalized.slice(2) : normalized.slice(1);
@@ -361,22 +361,20 @@ function parseCQuotedToken(
   return undefined;
 }
 
-function stripABPrefixes(
-  rawOld: string,
-  rawNew: string
-): { oldPath: string; newPath: string } | undefined {
+function stripABPrefixes(rawOld: string, rawNew: string): string[] | undefined {
+  if (rawOld === '/dev/null' && rawNew.startsWith('b/')) {
+    return [rawNew.slice(2)];
+  }
+  if (rawNew === '/dev/null' && rawOld.startsWith('a/')) {
+    return [rawOld.slice(2)];
+  }
   if (!rawOld.startsWith('a/') || !rawNew.startsWith('b/')) {
     return undefined;
   }
-  return {
-    oldPath: rawOld.slice(2),
-    newPath: rawNew.slice(2),
-  };
+  return [rawOld.slice(2), rawNew.slice(2)];
 }
 
-function parseDiffGitHeader(
-  headerLine: string
-): { oldPath: string; newPath: string } | undefined {
+function parseDiffGitHeader(headerLine: string): string[] | undefined {
   if (!headerLine.startsWith('diff --git ')) {
     return undefined;
   }
@@ -419,6 +417,12 @@ function parseDiffGitHeader(
   }
 
   // Case 3: Both paths are unquoted
+  if (rest.startsWith('/dev/null b/')) {
+    return [rest.slice('/dev/null b/'.length)];
+  }
+  if (rest.startsWith('a/') && rest.endsWith(' /dev/null')) {
+    return [rest.slice(2, -' /dev/null'.length)];
+  }
   if (!rest.startsWith('a/')) {
     return undefined;
   }
@@ -431,18 +435,14 @@ function parseDiffGitHeader(
       rest.slice(2 + pathLen + 1, 2 + pathLen + 3) === 'b/' &&
       rest.slice(2, 2 + pathLen) === rest.slice(2 + pathLen + 3)
     ) {
-      const symmetricPath = rest.slice(2, 2 + pathLen);
-      return { oldPath: symmetricPath, newPath: symmetricPath };
+      return [rest.slice(2, 2 + pathLen)];
     }
   }
 
   // Unambiguous single ` b/` separator (e.g. normal rename)
   const firstSep = rest.indexOf(' b/', 2);
   if (firstSep !== -1 && rest.indexOf(' b/', firstSep + 3) === -1) {
-    return {
-      oldPath: rest.slice(2, firstSep),
-      newPath: rest.slice(firstSep + 3),
-    };
+    return [rest.slice(2, firstSep), rest.slice(firstSep + 3)];
   }
 
   return undefined;
@@ -484,9 +484,10 @@ function extractSectionPaths(sectionLines: readonly string[]): string[] {
   const headerLine = stripTrailingCr(sectionLines[0] ?? '');
   const parsedHeader = parseDiffGitHeader(headerLine);
 
-  if (parsedHeader) {
-    paths.add(parsedHeader.oldPath);
-    paths.add(parsedHeader.newPath);
+  if (parsedHeader && parsedHeader.length > 0) {
+    for (const filePath of parsedHeader) {
+      paths.add(filePath);
+    }
     return [...paths];
   }
 
@@ -515,6 +516,18 @@ function extractSectionPaths(sectionLines: readonly string[]): string[] {
       const newPath = parseUnifiedFileHeaderPath(line.slice('+++ '.length), 'b/');
       if (newPath) {
         paths.add(newPath);
+      }
+    } else if (line.startsWith('Binary files ')) {
+      const binaryMatch = line.match(/^Binary files (.+) and (.+) differ$/);
+      if (binaryMatch) {
+        const oldPath = parseUnifiedFileHeaderPath(binaryMatch[1], 'a/');
+        const newPath = parseUnifiedFileHeaderPath(binaryMatch[2], 'b/');
+        if (oldPath) {
+          paths.add(oldPath);
+        }
+        if (newPath) {
+          paths.add(newPath);
+        }
       }
     }
   }
@@ -557,10 +570,13 @@ export function filterDiffSections(diffOutput: string, excludePatterns: string[]
   const keptSections: string[][] = [];
   for (const section of sections) {
     const sectionPaths = extractSectionPaths(section);
-    const shouldExclude = sectionPaths.some((sectionPath) => {
-      const normalized = normalizeGlobPath(sectionPath);
-      return compiled.some((tokens) => matchTokens(tokens, normalized));
-    });
+    // Fail closed when exclude patterns are active and section paths cannot be determined
+    const shouldExclude =
+      sectionPaths.length === 0 ||
+      sectionPaths.some((sectionPath) => {
+        const normalized = normalizeGlobPath(sectionPath);
+        return compiled.some((tokens) => matchTokens(tokens, normalized));
+      });
 
     if (!shouldExclude) {
       keptSections.push(section);

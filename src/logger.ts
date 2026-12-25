@@ -37,10 +37,10 @@ const ALLOWED_ERROR_CODES = new Set<string>([
 ]);
 
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/g;
-const URL_CREDENTIAL_PATTERN = /(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi;
+const URL_CREDENTIAL_PATTERN = /(https?:\/\/)[^\s/@]+@/gi;
 const BEARER_TOKEN_PATTERN = /\bBearer\s+\S+/gi;
 const SECRET_TOKEN_PATTERN =
-  /\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,})\b/g;
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|sk-[A-Za-z0-9_-]{8,})\b/g;
 
 export class LogManager {
   private static channel: vscode.OutputChannel | undefined;

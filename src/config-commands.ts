@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { ConfigManager, resolveConfigTarget } from './config';
+import { formatMessage } from './i18n';
 import { LLMManager } from './llm';
 import { CommitStyle } from './types';
 import { LogManager } from './logger';
@@ -18,13 +19,6 @@ export interface IssueReportMetadata {
   os: string;
   commitStyle: CommitStyle;
   commitLanguage: string;
-}
-
-function formatMessage(template: string, ...args: string[]): string {
-  return args.reduce(
-    (text, value, index) => text.replace(`{${index}}`, () => value),
-    template
-  );
 }
 
 export function formatIssueMetadataSummary(metadata: IssueReportMetadata): string {
@@ -75,7 +69,8 @@ async function showNoModelsWarning(): Promise<void> {
 }
 
 async function promptModelSelection(
-  models: readonly vscode.LanguageModelChat[]
+  models: readonly vscode.LanguageModelChat[],
+  scopeUri?: vscode.Uri
 ): Promise<void> {
   const translation = ConfigManager.getTranslation();
   const activeModelId = ConfigManager.getModelId();
@@ -109,13 +104,17 @@ async function promptModelSelection(
     return;
   }
 
-  const config = vscode.workspace.getConfiguration('gitCommitGenerator');
-  const target = resolveConfigTarget(config, 'modelFamily');
+  const config = vscode.workspace.getConfiguration('gitCommitGenerator', scopeUri);
+  const target = resolveConfigTarget(config, 'modelFamily', scopeUri);
   try {
-    if (ConfigManager.getConfig().modelFamily !== selected.model.family) {
-      await LLMManager.withModelFamilyUpdate(async () => {
-        await config.update('modelFamily', selected.model.family, target);
-      }, selected.model.family);
+    if (ConfigManager.getConfig(scopeUri).modelFamily !== selected.model.family) {
+      await LLMManager.withModelFamilyUpdate(
+        async () => {
+          await config.update('modelFamily', selected.model.family, target);
+        },
+        selected.model.family,
+        scopeUri
+      );
     }
     await ConfigManager.setModelId(selected.model.id);
     LLMManager.clearModelCache();
@@ -129,9 +128,9 @@ async function promptModelSelection(
   }
 }
 
-async function setUseGitmojis(newValue: boolean): Promise<void> {
-  const config = vscode.workspace.getConfiguration('gitCommitGenerator');
-  const target = resolveConfigTarget(config, 'useGitmojis');
+async function setUseGitmojis(newValue: boolean, scopeUri?: vscode.Uri): Promise<void> {
+  const config = vscode.workspace.getConfiguration('gitCommitGenerator', scopeUri);
+  const target = resolveConfigTarget(config, 'useGitmojis', scopeUri);
   try {
     await config.update('useGitmojis', newValue, target);
     LogManager.info(`Gitmojis ${newValue ? 'enabled' : 'disabled'}`);
@@ -205,7 +204,8 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
   // Command to select language model
   const selectModelDisposable = vscode.commands.registerCommand(
     'git-commit-generator.selectModel',
-    async () => {
+    async (source?: unknown) => {
+      const scopeUri = ConfigManager.resolveScopeUri(source);
       const translation = ConfigManager.getTranslation();
       let allModels: vscode.LanguageModelChat[] | undefined;
 
@@ -237,7 +237,7 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
         return;
       }
 
-      await promptModelSelection(allModels);
+      await promptModelSelection(allModels, scopeUri);
     }
   );
 
@@ -255,7 +255,8 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
   // Command to refresh/check available models and open selector
   const refreshModelsDisposable = vscode.commands.registerCommand(
     'git-commit-generator.refreshModels',
-    async () => {
+    async (source?: unknown) => {
+      const scopeUri = ConfigManager.resolveScopeUri(source);
       const translation = ConfigManager.getTranslation();
       // Clear the cache once to force a fresh model fetch
       LLMManager.clearModelCache();
@@ -296,16 +297,17 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
       }
 
       // Open the model selector directly with the freshly fetched models
-      await promptModelSelection(models);
+      await promptModelSelection(models, scopeUri);
     }
   );
 
   // Command to select commit style
   const selectStyleDisposable = vscode.commands.registerCommand(
     'git-commit-generator.selectStyle',
-    async () => {
-      const config = vscode.workspace.getConfiguration('gitCommitGenerator');
-      const currentStyle = ConfigManager.getConfig().style;
+    async (source?: unknown) => {
+      const scopeUri = ConfigManager.resolveScopeUri(source);
+      const config = vscode.workspace.getConfiguration('gitCommitGenerator', scopeUri);
+      const currentStyle = ConfigManager.getConfig(scopeUri).style;
       const translation = ConfigManager.getTranslation();
 
       const groupedStyles = groupStylesByCategory(styles);
@@ -342,7 +344,7 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
         return;
       }
 
-      const target = resolveConfigTarget(config, 'style');
+      const target = resolveConfigTarget(config, 'style', scopeUri);
       try {
         await config.update('style', selected.styleId, target);
         LogManager.info(`Commit style selected (${selected.styleId})`);
@@ -359,33 +361,37 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
   // Command to toggle gitmojis (Command Palette & keybindings)
   const toggleGitmojisDisposable = vscode.commands.registerCommand(
     'git-commit-generator.toggleGitmojis',
-    async () => {
-      const currentValue = ConfigManager.getConfig().useGitmojis;
-      await setUseGitmojis(!currentValue);
+    async (source?: unknown) => {
+      const scopeUri = ConfigManager.resolveScopeUri(source);
+      const currentValue = ConfigManager.getConfig(scopeUri).useGitmojis;
+      await setUseGitmojis(!currentValue, scopeUri);
     }
   );
 
   // Explicit enable/disable gitmoji commands for SCM overflow menu state
   const enableGitmojisDisposable = vscode.commands.registerCommand(
     'git-commit-generator.enableGitmojis',
-    async () => {
-      await setUseGitmojis(true);
+    async (source?: unknown) => {
+      const scopeUri = ConfigManager.resolveScopeUri(source);
+      await setUseGitmojis(true, scopeUri);
     }
   );
 
   const disableGitmojisDisposable = vscode.commands.registerCommand(
     'git-commit-generator.disableGitmojis',
-    async () => {
-      await setUseGitmojis(false);
+    async (source?: unknown) => {
+      const scopeUri = ConfigManager.resolveScopeUri(source);
+      await setUseGitmojis(false, scopeUri);
     }
   );
 
   // Command to report an issue or request a feature with non-sensitive metadata preview
   const reportIssueDisposable = vscode.commands.registerCommand(
     'git-commit-generator.reportIssue',
-    async () => {
+    async (source?: unknown) => {
+      const scopeUri = ConfigManager.resolveScopeUri(source);
       const translation = ConfigManager.getTranslation();
-      const config = ConfigManager.getConfig();
+      const config = ConfigManager.getConfig(scopeUri);
       const rawVersion = (context.extension.packageJSON as { version?: unknown } | undefined)
         ?.version;
       const extensionVersion =
@@ -403,8 +409,11 @@ export function registerConfigCommands(context: vscode.ExtensionContext): void {
 
       const metadataSummary = formatIssueMetadataSummary(metadata);
       const selection = await vscode.window.showInformationMessage(
-        formatMessage(translation.messages.reportIssuePreview, metadataSummary),
-        { modal: true },
+        translation.messages.reportIssueTitle,
+        {
+          modal: true,
+          detail: formatMessage(translation.messages.reportIssuePreview, metadataSummary),
+        },
         translation.messages.reportIssueOpen
       );
 

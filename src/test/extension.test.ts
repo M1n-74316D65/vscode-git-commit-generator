@@ -1,9 +1,15 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import { suite, test } from 'mocha';
 import * as vscode from 'vscode';
-import { ConfigManager, migrateLegacyState, resolveConfigTarget } from '../config';
+import {
+  ConfigManager,
+  extractPreferredUri,
+  migrateLegacyState,
+  resolveConfigTarget,
+} from '../config';
 import {
   buildIssueReportUrl,
   formatIssueMetadataSummary,
@@ -14,7 +20,19 @@ import {
   resolveScope,
   tryAcquireGenerationLock,
 } from '../commands';
-import { getTranslation } from '../i18n';
+import { formatMessage, getTranslation } from '../i18n';
+import {
+  COMMIT_STYLES,
+  DEFAULT_BODY_THRESHOLD,
+  DEFAULT_EXCLUDE_FILES,
+  DEFAULT_MODEL_FAMILY,
+  DEFAULT_RECENT_COMMITS_COUNT,
+  MAX_BODY_THRESHOLD,
+  MAX_RECENT_COMMITS_COUNT,
+  MIN_BODY_THRESHOLD,
+  MIN_RECENT_COMMITS_COUNT,
+  SUPPORTED_LANGUAGES,
+} from '../types';
 import { en } from '../i18n/en';
 import { es } from '../i18n/es';
 import { LogManager } from '../logger';
@@ -59,6 +77,91 @@ function flattenStringLeaves(
 
 function extractPlaceholders(text: string): string[] {
   return [...new Set(Array.from(text.matchAll(/\{\d+\}/g), (match) => match[0]))].sort();
+}
+
+interface VerifyVsixModule {
+  verifyVsixBuffer: (
+    buffer: Buffer,
+    options?: {
+      repoRoot?: string;
+      sourceManifest?: Record<string, unknown>;
+      expectedEntries?: string[];
+    }
+  ) => { size: number; fileCount: number; files: string[] };
+}
+
+const loadEsmModule = new Function('url', 'return import(url)') as (
+  url: string
+) => Promise<VerifyVsixModule>;
+
+function buildStoredZip(files: ReadonlyArray<{ name: string; content: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const file of files) {
+    const nameBuf = Buffer.from(file.name, 'utf8');
+    const data = file.content;
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0, 6);
+    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(0, 14);
+    localHeader.writeUInt32LE(data.length, 18);
+    localHeader.writeUInt32LE(data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+    localParts.push(localHeader, nameBuf, data);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(0, 16);
+    centralHeader.writeUInt32LE(data.length, 20);
+    centralHeader.writeUInt32LE(data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+    centralParts.push(centralHeader, nameBuf);
+
+    offset += localHeader.length + nameBuf.length + data.length;
+  }
+
+  const centralDirSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralDirSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+function makeFakePng(width: number, height: number): Buffer {
+  const png = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+  png.writeUInt32BE(13, 8);
+  png.write('IHDR', 12, 'ascii');
+  png.writeUInt32BE(width, 16);
+  png.writeUInt32BE(height, 20);
+  return png;
 }
 
 suite('Git Commit Generator', () => {
@@ -258,6 +361,76 @@ suite('Git Commit Generator', () => {
     assert.strictEqual(
       resolveConfigTarget(makeConfig(undefined), 'style'),
       vscode.ConfigurationTarget.Global
+    );
+    // Out-of-workspace scopeUri must not return WorkspaceFolder (which throws on update)
+    const outsideUri = vscode.Uri.file('/nonexistent-outside-workspace-dir/file.ts');
+    assert.strictEqual(
+      resolveConfigTarget(
+        makeConfig({ workspaceFolderValue: 'a', workspaceValue: 'b', globalValue: 'c' }),
+        'style',
+        outsideUri
+      ),
+      vscode.ConfigurationTarget.Workspace
+    );
+    assert.strictEqual(
+      resolveConfigTarget(makeConfig({ workspaceFolderValue: 'a', globalValue: 'c' }), 'style', outsideUri),
+      vscode.ConfigurationTarget.Global
+    );
+  });
+
+  test('extractPreferredUri and resolveScopeUri handle file URIs, SCM arguments, and workspace fallbacks', () => {
+    const fileUri = vscode.Uri.file('/repo/src/index.ts');
+    const outputUri = vscode.Uri.parse('output:extension-output-1');
+    const untitledUri = vscode.Uri.parse('untitled:Untitled-1');
+    const repoRootUri = vscode.Uri.file('/repo');
+    const resourceUri = vscode.Uri.file('/repo/src/app.ts');
+
+    assert.strictEqual(extractPreferredUri(fileUri), fileUri);
+    assert.strictEqual(extractPreferredUri(outputUri), undefined);
+    assert.strictEqual(extractPreferredUri(untitledUri), undefined);
+    assert.strictEqual(extractPreferredUri({ rootUri: repoRootUri }), repoRootUri);
+    assert.strictEqual(extractPreferredUri({ resourceUri }), resourceUri);
+    assert.strictEqual(extractPreferredUri({ rootUri: outputUri }), undefined);
+    assert.strictEqual(extractPreferredUri({ resourceUri: untitledUri }), undefined);
+    assert.strictEqual(extractPreferredUri(null), undefined);
+    assert.strictEqual(extractPreferredUri('invalid'), undefined);
+    assert.strictEqual(extractPreferredUri(outputUri, fileUri), fileUri);
+
+    const folderA: vscode.WorkspaceFolder = {
+      uri: vscode.Uri.file('/ws/a'),
+      name: 'a',
+      index: 0,
+    };
+    const folderB: vscode.WorkspaceFolder = {
+      uri: vscode.Uri.file('/ws/b'),
+      name: 'b',
+      index: 1,
+    };
+    const virtualFolder: vscode.WorkspaceFolder = {
+      uri: vscode.Uri.parse('vscode-vfs://github/owner/repo'),
+      name: 'virtual',
+      index: 2,
+    };
+
+    assert.strictEqual(
+      ConfigManager.resolveScopeUri(repoRootUri, [folderA, folderB], fileUri),
+      repoRootUri
+    );
+    assert.strictEqual(
+      ConfigManager.resolveScopeUri(undefined, [folderA, folderB], fileUri),
+      fileUri
+    );
+    assert.strictEqual(
+      ConfigManager.resolveScopeUri(undefined, [folderA], outputUri),
+      folderA.uri
+    );
+    assert.strictEqual(
+      ConfigManager.resolveScopeUri(undefined, [folderA, virtualFolder], undefined),
+      folderA.uri
+    );
+    assert.strictEqual(
+      ConfigManager.resolveScopeUri(undefined, [folderA, folderB], undefined),
+      undefined
     );
   });
 
@@ -477,5 +650,258 @@ suite('Git Commit Generator', () => {
     releaseGenerationLock();
     assert.strictEqual(tryAcquireGenerationLock(), true);
     releaseGenerationLock();
+  });
+
+  test('engine floor matches @types/vscode and CI/publish workflows', () => {
+    const root = path.resolve(__dirname, '../..');
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    const engineRange: string = manifest.engines.vscode;
+    assert.match(engineRange, /^\^\d+\.\d+\.\d+$/);
+    const engineFloor = engineRange.slice(1);
+    assert.strictEqual(manifest.devDependencies['@types/vscode'], engineFloor);
+
+    const ciWorkflow = fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
+    const publishWorkflow = fs.readFileSync(
+      path.join(root, '.github/workflows/publish.yml'),
+      'utf8'
+    );
+    assert.ok(ciWorkflow.includes(`"${engineFloor}"`), 'ci.yml must test engine floor');
+    assert.ok(publishWorkflow.includes(`"${engineFloor}"`), 'publish.yml must test engine floor');
+    assert.ok(publishWorkflow.includes('concurrency:'), 'publish.yml must serialize publish runs');
+    assert.ok(
+      publishWorkflow.includes("github.event_name == 'push' && github.ref_type == 'tag'") &&
+        publishWorkflow.includes("github.event_name == 'workflow_dispatch' && inputs.publish == true"),
+      'publish.yml must guard dry-run workflow_dispatch on tags'
+    );
+  });
+
+  test('verifyVsixBuffer enforces exact allowlist, manifest parity, icon dimensions, and doc hygiene', async () => {
+    const root = path.resolve(__dirname, '../..');
+    const verifyModule = await loadEsmModule(
+      pathToFileURL(path.join(root, 'scripts/verify-vsix.mjs')).href
+    );
+    const sourceManifest = {
+      name: 'demo-ext',
+      publisher: 'demo-pub',
+      version: '1.2.3',
+      main: './out/extension.js',
+      icon: 'resources/icon.png',
+      engines: { vscode: '^1.90.0' },
+      extensionKind: ['workspace'],
+      capabilities: { untrustedWorkspaces: { supported: false } },
+      contributes: {
+        commands: [{ command: 'demo.run' }],
+        menus: { 'scm/title': [{ command: 'demo.run' }] },
+        configuration: { properties: { 'demo.flag': { type: 'boolean' } } },
+      },
+    };
+    const baseFiles = [
+      { name: '[Content_Types].xml', content: Buffer.from('<Types/>') },
+      { name: 'extension.vsixmanifest', content: Buffer.from('<PackageManifest/>') },
+      { name: 'extension/package.json', content: Buffer.from(JSON.stringify(sourceManifest)) },
+      { name: 'extension/readme.md', content: Buffer.from('# Demo\n') },
+      { name: 'extension/changelog.md', content: Buffer.from('# Changelog\n') },
+      { name: 'extension/LICENSE.txt', content: Buffer.from('MIT') },
+      { name: 'extension/resources/icon.png', content: makeFakePng(128, 128) },
+      { name: 'extension/out/extension.js', content: Buffer.from('') },
+    ];
+    const expectedEntries = baseFiles.map((file) => file.name);
+    const opts = { repoRoot: root, sourceManifest, expectedEntries };
+
+    // Valid synthetic VSIX passes
+    const validResult = verifyModule.verifyVsixBuffer(buildStoredZip(baseFiles), opts);
+    assert.strictEqual(validResult.fileCount, baseFiles.length);
+
+    // Unexpected dot-directory leak fails
+    assert.throws(
+      () =>
+        verifyModule.verifyVsixBuffer(
+          buildStoredZip([
+            ...baseFiles,
+            { name: 'extension/.muse/worktrees/leak.json', content: Buffer.from('{}') },
+          ]),
+          opts
+        ),
+      /Forbidden file|Unexpected file/
+    );
+
+    // Stale JS file outside exact allowlist fails
+    assert.throws(
+      () =>
+        verifyModule.verifyVsixBuffer(
+          buildStoredZip([
+            ...baseFiles,
+            { name: 'extension/out/stale.js', content: Buffer.from('') },
+          ]),
+          opts
+        ),
+      /Unexpected file/
+    );
+
+    // Missing required file fails
+    assert.throws(
+      () => verifyModule.verifyVsixBuffer(buildStoredZip(baseFiles.slice(0, -1)), opts),
+      /Required file/
+    );
+
+    // Manifest version or engine mismatch fails
+    const wrongVersion = baseFiles.map((file) =>
+      file.name === 'extension/package.json'
+        ? { ...file, content: Buffer.from(JSON.stringify({ ...sourceManifest, version: '9.9.9' })) }
+        : file
+    );
+    assert.throws(
+      () => verifyModule.verifyVsixBuffer(buildStoredZip(wrongVersion), opts),
+      /version does not match/
+    );
+
+    const wrongEngine = baseFiles.map((file) =>
+      file.name === 'extension/package.json'
+        ? {
+            ...file,
+            content: Buffer.from(
+              JSON.stringify({ ...sourceManifest, engines: { vscode: '^1.95.0' } })
+            ),
+          }
+        : file
+    );
+    assert.throws(
+      () => verifyModule.verifyVsixBuffer(buildStoredZip(wrongEngine), opts),
+      /engines\.vscode does not match/
+    );
+
+    // Non-128x128 icon PNG fails
+    const badIcon = baseFiles.map((file) =>
+      file.name === 'extension/resources/icon.png'
+        ? { ...file, content: makeFakePng(64, 64) }
+        : file
+    );
+    assert.throws(
+      () => verifyModule.verifyVsixBuffer(buildStoredZip(badIcon), opts),
+      /128x128/
+    );
+
+    // Control character in changelog fails
+    const badChangelog = baseFiles.map((file) =>
+      file.name === 'extension/changelog.md'
+        ? { ...file, content: Buffer.from('# Changelog\nBad \x07bell\n') }
+        : file
+    );
+    assert.throws(
+      () => verifyModule.verifyVsixBuffer(buildStoredZip(badChangelog), opts),
+      /control character/i
+    );
+  });
+
+  test('every key in en.messages, en.progress, and en.labels is referenced in runtime sources', () => {
+    const sourceRoot = path.resolve(__dirname, '../../src');
+    const runtimeFiles = collectRuntimeTsFiles(sourceRoot, sourceRoot).filter(
+      (file) => !path.relative(sourceRoot, file).replace(/\\/g, '/').startsWith('i18n/')
+    );
+    const runtimeText = runtimeFiles.map((file) => fs.readFileSync(file, 'utf8')).join('\n');
+
+    const unused: string[] = [];
+    for (const section of ['messages', 'progress', 'labels'] as const) {
+      for (const key of Object.keys(en[section])) {
+        if (!new RegExp(`\\b${key}\\b`).test(runtimeText)) {
+          unused.push(`${section}.${key}`);
+        }
+      }
+    }
+
+    assert.deepStrictEqual(unused, [], `Unused i18n keys: ${unused.join(', ')}`);
+  });
+
+  test('LogManager.sanitizeMessage redacts single-token HTTPS credentials and additional token formats', () => {
+    const raw =
+      'clone https://glpat-1234567890@gitlab.example.com/org/repo.git token=glpat-abcdef123456 slack=xoxb-12345678-abc ok=https://example.com/pkg/@vscode/vsce';
+    const sanitized = LogManager.sanitizeMessage(raw);
+    assert.ok(!sanitized.includes('glpat-1234567890'));
+    assert.ok(sanitized.includes('https://[REDACTED]@gitlab.example.com/org/repo.git'));
+    assert.ok(!sanitized.includes('glpat-abcdef123456'));
+    assert.ok(!sanitized.includes('xoxb-12345678-abc'));
+    assert.ok(sanitized.includes('https://example.com/pkg/@vscode/vsce'));
+  });
+
+  test('NotificationManager.showError suppresses duplicate Error objects across different messages', async () => {
+    NotificationManager.resetPendingForTests();
+    const originalShowError = vscode.window.showErrorMessage;
+    const originalLogError = LogManager.error;
+    let toastCalls = 0;
+    let logCalls = 0;
+
+    vscode.window.showErrorMessage = ((..._args: unknown[]) => {
+      toastCalls++;
+      return Promise.resolve(undefined);
+    }) as typeof vscode.window.showErrorMessage;
+    LogManager.error = () => {
+      logCalls++;
+    };
+
+    try {
+      const sharedError = new Error('boom');
+      await NotificationManager.showError('First message', 'first log', sharedError);
+      await NotificationManager.showError('Second message', 'second log', sharedError);
+      assert.strictEqual(toastCalls, 1);
+      assert.strictEqual(logCalls, 1);
+
+      const freshError = new Error('boom');
+      await NotificationManager.showError('Third message', 'third log', freshError);
+      assert.strictEqual(toastCalls, 2);
+      assert.strictEqual(logCalls, 2);
+    } finally {
+      vscode.window.showErrorMessage = originalShowError;
+      LogManager.error = originalLogError;
+      NotificationManager.resetPendingForTests();
+    }
+  });
+
+  test('formatMessage substitutes placeholders in a single pass', () => {
+    assert.strictEqual(formatMessage('{0} -> {1}', '{1}', 'ok'), '{1} -> ok');
+    assert.strictEqual(formatMessage('{0}/{0}', 'dup'), 'dup/dup');
+    assert.strictEqual(formatMessage('{0} and {2}', 'first'), 'first and {2}');
+  });
+
+  test('package.json configuration defaults, bounds, and enums match src/types.ts constants', () => {
+    const root = path.resolve(__dirname, '../..');
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    const properties = manifest.contributes.configuration.properties;
+
+    assert.deepStrictEqual(properties['gitCommitGenerator.language'].enum, [
+      'auto',
+      ...SUPPORTED_LANGUAGES,
+    ]);
+    assert.deepStrictEqual(properties['gitCommitGenerator.style'].enum, [...COMMIT_STYLES]);
+    assert.deepStrictEqual(properties['gitCommitGenerator.excludeFiles'].default, [
+      ...DEFAULT_EXCLUDE_FILES,
+    ]);
+    assert.strictEqual(
+      properties['gitCommitGenerator.modelFamily'].default,
+      DEFAULT_MODEL_FAMILY
+    );
+    assert.strictEqual(
+      properties['gitCommitGenerator.bodyThreshold'].default,
+      DEFAULT_BODY_THRESHOLD
+    );
+    assert.strictEqual(
+      properties['gitCommitGenerator.bodyThreshold'].minimum,
+      MIN_BODY_THRESHOLD
+    );
+    assert.strictEqual(
+      properties['gitCommitGenerator.bodyThreshold'].maximum,
+      MAX_BODY_THRESHOLD
+    );
+    assert.strictEqual(
+      properties['gitCommitGenerator.recentCommitsCount'].default,
+      DEFAULT_RECENT_COMMITS_COUNT
+    );
+    assert.strictEqual(
+      properties['gitCommitGenerator.recentCommitsCount'].minimum,
+      MIN_RECENT_COMMITS_COUNT
+    );
+    assert.strictEqual(
+      properties['gitCommitGenerator.recentCommitsCount'].maximum,
+      MAX_RECENT_COMMITS_COUNT
+    );
   });
 });

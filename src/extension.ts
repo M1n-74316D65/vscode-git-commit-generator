@@ -39,12 +39,14 @@ export function activate(context: vscode.ExtensionContext): void {
     registerCommands(context);
     registerConfigCommands(context);
 
-    // Clear pinned modelId and cache when the user edits modelFamily directly in Settings
+    // Clear cached git path or pinned modelId/cache when user edits relevant settings
     context.subscriptions.push(
       vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration('git.path')) {
+          GitManager.clearCachedGitPath();
+        }
         if (event.affectsConfiguration('gitCommitGenerator.modelFamily')) {
-          const currentFamily = ConfigManager.getConfig().modelFamily;
-          if (!LLMManager.consumeInternalModelFamilyUpdate(currentFamily)) {
+          if (!LLMManager.shouldIgnoreModelFamilyChange()) {
             LLMManager.clearModelCache();
             void ConfigManager.clearModelId().catch((error) => {
               LogManager.warn(
@@ -75,6 +77,8 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
+  GitManager.clearCachedGitPath();
+  NotificationManager.resetPendingForTests();
   LLMManager.clearModelCache();
   LogManager.dispose();
 }

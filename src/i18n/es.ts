@@ -39,11 +39,8 @@ Reglas:
     reportIssuePreview:
       'Se completarán los siguientes metadatos no confidenciales en tu navegador. No se incluyen diffs, prompts, registros ni rutas de archivos:\n\n{0}',
     reportIssueOpen: 'Abrir incidencia en GitHub',
-    reportIssueCancel: 'Cancelar',
     configSaveFailed:
       'No se puede guardar la configuración. Revisa tu archivo de configuración y abre los registros para ver más información.',
-    gitmojisEnabled: 'Gitmojis activados.',
-    gitmojisDisabled: 'Gitmojis desactivados.',
     llmConsentRequired: 'Permite el acceso a la API de Modelos de Lenguaje.',
     rateLimited: 'Se alcanzó el límite de solicitudes del modelo. Inténtalo de nuevo más tarde.',
     diffTooLarge: 'El diff es grande. La extensión lo redujo para ajustarlo al contexto del modelo.',
@@ -54,8 +51,6 @@ Reglas:
     analyzingModel: 'Comprobando modelos disponibles.',
     analyzingHistory: 'Leyendo commits recientes.',
     fetchingModels: 'Buscando modelos de lenguaje disponibles.',
-    buildingModelList: 'Preparando la lista de modelos.',
-    showingModelSelection: 'Abriendo la lista de modelos.',
     selectLanguageModel: 'Selecciona un modelo de lenguaje para generar commits',
     modelsAvailableTitle: 'Git Commit Generator: {0} modelos disponibles',
     refreshingModels: 'Actualizando modelos de lenguaje disponibles.',

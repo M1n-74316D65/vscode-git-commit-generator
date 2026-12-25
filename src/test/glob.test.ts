@@ -217,4 +217,68 @@ suite('Glob Matcher & Diff Section Filtering', () => {
     assert.ok(filtered.includes('src/app.ts'));
     assert.ok(!filtered.includes('SECRET'));
   });
+
+  test('matchesGlob and filterDiffSections normalize consecutive slashes in file paths', () => {
+    assert.strictEqual(matchesGlob('**/.env*', 'a//b/.env'), true);
+    assert.strictEqual(matchesGlob('a/**/.env', 'a//b/.env'), true);
+
+    const diff = [
+      'diff --git a/a//b/.env b/a//b/.env',
+      '--- a/a//b/.env',
+      '+++ b/a//b/.env',
+      '@@ -1 +1 @@',
+      '+DOUBLE_SLASH_SECRET=1',
+      'diff --git a/src/ok.ts b/src/ok.ts',
+      '--- a/src/ok.ts',
+      '+++ b/src/ok.ts',
+      '@@ -1 +1 @@',
+      '+ok',
+    ].join('\n');
+
+    const filtered = filterDiffSections(diff, ['a/**/.env']);
+    assert.ok(!filtered.includes('DOUBLE_SLASH_SECRET'));
+    assert.ok(filtered.includes('src/ok.ts'));
+  });
+
+  test('filterDiffSections excludes /dev/null headers and binary sections without ---/+++ lines', () => {
+    const diff = [
+      'diff --git /dev/null b/.env',
+      'new file mode 100644',
+      'index 0000000..1111111',
+      'diff --git a/.env /dev/null',
+      'deleted file mode 100644',
+      'index 1111111..0000000',
+      'diff --git /dev/null b/dir b/.env.db',
+      'new file mode 100644',
+      'Binary files /dev/null and b/dir b/.env.db differ',
+      'diff --git a/src/keep.ts b/src/keep.ts',
+      '--- a/src/keep.ts',
+      '+++ b/src/keep.ts',
+      '@@ -1 +1 @@',
+      '+keep',
+    ].join('\n');
+
+    const filtered = filterDiffSections(diff, ['**/.env*']);
+    assert.ok(!filtered.includes('.env'));
+    assert.ok(!filtered.includes('Binary files'));
+    assert.ok(filtered.includes('src/keep.ts'));
+    assert.strictEqual(GitManager.computeStatsFromDiff(filtered).filesChanged, 1);
+  });
+
+  test('filterDiffSections fails closed on unparseable diff sections when exclude patterns are active', () => {
+    const diff = [
+      'diff --git malformed_header_without_prefixes',
+      '+SECRET=1',
+      'diff --git a/src/safe.ts b/src/safe.ts',
+      '--- a/src/safe.ts',
+      '+++ b/src/safe.ts',
+      '@@ -1 +1 @@',
+      '+safe',
+    ].join('\n');
+
+    const filtered = filterDiffSections(diff, ['**/.env*']);
+    assert.ok(!filtered.includes('SECRET=1'));
+    assert.ok(!filtered.includes('malformed_header_without_prefixes'));
+    assert.ok(filtered.includes('src/safe.ts'));
+  });
 });

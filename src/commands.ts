@@ -2,12 +2,17 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { GitManager } from './git';
 import { LLMManager } from './llm';
-import { ConfigManager } from './config';
-import { GenerationContext } from './types';
+import { ConfigManager, extractPreferredUri } from './config';
+import { GenerationContext, GitDiff } from './types';
 import { LogManager } from './logger';
 import { NotificationManager } from './notifications';
 
 export type GenerationScope = 'auto' | 'staged' | 'all';
+
+export type ScopedDiffResolution =
+  | { kind: 'diff'; scope: 'staged' | 'all'; diff: GitDiff }
+  | { kind: 'allStagedExcluded' }
+  | { kind: 'empty'; scope: 'staged' | 'all' };
 
 // Single-flight lock: only one generation may run at a time
 let generationInProgress = false;
@@ -44,13 +49,34 @@ export function resolveScope(
   return hasStagedChanges ? 'staged' : 'all';
 }
 
-function extractPreferredUri(
-  sourceControl?: vscode.SourceControl | vscode.Uri
-): vscode.Uri | undefined {
-  if (sourceControl instanceof vscode.Uri) {
-    return sourceControl;
+export async function resolveScopedDiff(
+  scope: GenerationScope,
+  gitManager: GitManager,
+  excludeFiles: string[],
+  signal?: AbortSignal
+): Promise<ScopedDiffResolution> {
+  if (scope === 'auto') {
+    const stagedDiff = await gitManager.getDiff('staged', excludeFiles, signal);
+    if (stagedDiff) {
+      return { kind: 'diff', scope: resolveScope('auto', true), diff: stagedDiff };
+    }
+    if (await gitManager.hasStagedChanges(signal)) {
+      return { kind: 'allStagedExcluded' };
+    }
+    const allDiff = await gitManager.getDiff('all', excludeFiles, signal);
+    return allDiff
+      ? { kind: 'diff', scope: resolveScope('auto', false), diff: allDiff }
+      : { kind: 'empty', scope: 'all' };
   }
-  return sourceControl?.rootUri ?? vscode.window.activeTextEditor?.document.uri;
+
+  const diff = await gitManager.getDiff(scope, excludeFiles, signal);
+  if (diff) {
+    return { kind: 'diff', scope, diff };
+  }
+  if (scope === 'staged' && (await gitManager.hasStagedChanges(signal))) {
+    return { kind: 'allStagedExcluded' };
+  }
+  return { kind: 'empty', scope };
 }
 
 function getRepositoryQuickPickLabel(root: string): string {
@@ -97,7 +123,7 @@ export function registerCommands(context: vscode.ExtensionContext): void {
 
       gitRoot = GitManager.resolveRepositoryRoot(
         repositoryRoots,
-        extractPreferredUri(sourceControl)
+        extractPreferredUri(sourceControl, vscode.window.activeTextEditor?.document.uri)
       );
 
       if (!gitRoot) {
@@ -111,6 +137,7 @@ export function registerCommands(context: vscode.ExtensionContext): void {
             title: translation.messages.selectRepositoryTitle,
             placeHolder: translation.messages.selectRepository,
             ignoreFocusOut: true,
+            matchOnDescription: true,
           }
         );
         if (!selected) {
@@ -161,59 +188,32 @@ export function registerCommands(context: vscode.ExtensionContext): void {
 
                 progress.report({ increment: 5, message: translation.messages.generating });
 
-                // Resolve the effective scope (auto prefers staged changes without leaking
-                // unstaged edits when all staged files match excludeFiles)
-                let effectiveScope: 'staged' | 'all';
-                let diff;
-                if (scope === 'auto') {
-                  const stagedDiff = await gitManager.getDiff(
-                    'staged',
-                    config.excludeFiles,
-                    abortController.signal
-                  );
-                  if (stagedDiff) {
-                    effectiveScope = resolveScope('auto', true);
-                    diff = stagedDiff;
-                  } else if (await gitManager.hasStagedChanges(abortController.signal)) {
-                    void NotificationManager.showInfo(translation.messages.allStagedExcluded);
-                    return undefined;
-                  } else {
-                    effectiveScope = resolveScope('auto', false);
-                    diff = await gitManager.getDiff(
-                      'all',
-                      config.excludeFiles,
-                      abortController.signal
-                    );
-                  }
-                } else {
-                  effectiveScope = scope;
-                  diff = await gitManager.getDiff(
-                    effectiveScope,
-                    config.excludeFiles,
-                    abortController.signal
-                  );
-                  if (
-                    !diff &&
-                    effectiveScope === 'staged' &&
-                    (await gitManager.hasStagedChanges(abortController.signal))
-                  ) {
-                    void NotificationManager.showInfo(translation.messages.allStagedExcluded);
-                    return undefined;
-                  }
-                }
+                const resolution = await resolveScopedDiff(
+                  scope,
+                  gitManager,
+                  config.excludeFiles,
+                  abortController.signal
+                );
 
                 if (token.isCancellationRequested) {
                   return undefined;
                 }
 
-                if (!diff) {
+                if (resolution.kind === 'allStagedExcluded') {
+                  void NotificationManager.showInfo(translation.messages.allStagedExcluded);
+                  return undefined;
+                }
+
+                if (resolution.kind === 'empty') {
                   void NotificationManager.showWarning(
-                    effectiveScope === 'staged'
+                    resolution.scope === 'staged'
                       ? translation.messages.noStagedChanges
                       : translation.messages.noChanges
                   );
                   return undefined;
                 }
+
+                const diff = resolution.diff;
 
                 // Get recent commits for context
                 progress.report({

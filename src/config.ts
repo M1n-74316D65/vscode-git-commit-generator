@@ -2,23 +2,21 @@ import * as vscode from 'vscode';
 import {
   COMMIT_STYLES,
   CommitStyle,
+  DEFAULT_BODY_THRESHOLD,
   DEFAULT_EXCLUDE_FILES,
+  DEFAULT_MODEL_FAMILY,
+  DEFAULT_RECENT_COMMITS_COUNT,
   ExtensionConfig,
+  MAX_BODY_THRESHOLD,
+  MAX_RECENT_COMMITS_COUNT,
+  MIN_BODY_THRESHOLD,
+  MIN_RECENT_COMMITS_COUNT,
   SUPPORTED_LANGUAGES,
   SupportedLanguage,
 } from './types';
 import { getTranslation, Language, Translation } from './i18n';
 import { LogManager } from './logger';
 
-const DEFAULT_BODY_THRESHOLD = 5;
-const MIN_BODY_THRESHOLD = 1;
-const MAX_BODY_THRESHOLD = 50;
-
-const DEFAULT_RECENT_COMMITS_COUNT = 10;
-const MIN_RECENT_COMMITS_COUNT = 0;
-const MAX_RECENT_COMMITS_COUNT = 50;
-
-const DEFAULT_MODEL_FAMILY = 'gpt-4o';
 const LEGACY_CLEANUP_KEYS = ['hasShownWelcome', 'notificationLevel'] as const;
 
 function normalizeLocaleCode(locale: string): string {
@@ -40,16 +38,52 @@ function clampInteger(value: unknown, min: number, max: number, fallback: number
   return Math.min(Math.max(Math.round(value), min), max);
 }
 
+function asFileUri(value: unknown): vscode.Uri | undefined {
+  return value instanceof vscode.Uri && value.scheme === 'file' ? value : undefined;
+}
+
+/**
+ * Extract a preferred `file:` URI from a command argument (Uri, SourceControl,
+ * or SourceControlResourceState), falling back to the active editor URI.
+ */
+export function extractPreferredUri(
+  source?: unknown,
+  activeEditorUri?: vscode.Uri
+): vscode.Uri | undefined {
+  const directUri = asFileUri(source);
+  if (directUri) {
+    return directUri;
+  }
+
+  if (typeof source === 'object' && source !== null) {
+    const candidate = source as { rootUri?: unknown; resourceUri?: unknown };
+    const rootUri = asFileUri(candidate.rootUri);
+    if (rootUri) {
+      return rootUri;
+    }
+    const resourceUri = asFileUri(candidate.resourceUri);
+    if (resourceUri) {
+      return resourceUri;
+    }
+  }
+
+  return asFileUri(activeEditorUri);
+}
+
 /**
  * Pick the most specific configuration target already defining `key`
  * so updates are not silently shadowed by workspace or folder settings.
  */
 export function resolveConfigTarget(
   config: vscode.WorkspaceConfiguration,
-  key: string
+  key: string,
+  scopeUri?: vscode.Uri
 ): vscode.ConfigurationTarget {
   const inspected = config.inspect(key);
-  if (inspected?.workspaceFolderValue !== undefined) {
+  if (
+    inspected?.workspaceFolderValue !== undefined &&
+    (!scopeUri || Boolean(vscode.workspace.getWorkspaceFolder(scopeUri)))
+  ) {
     return vscode.ConfigurationTarget.WorkspaceFolder;
   }
   if (inspected?.workspaceValue !== undefined) {
@@ -133,6 +167,22 @@ export class ConfigManager {
 
   static async clearModelId(): Promise<void> {
     await this.globalState?.update('modelId', undefined);
+  }
+
+  static resolveScopeUri(
+    source?: unknown,
+    workspaceFolders: readonly vscode.WorkspaceFolder[] | undefined = vscode.workspace.workspaceFolders,
+    activeEditorUri: vscode.Uri | undefined = vscode.window.activeTextEditor?.document.uri
+  ): vscode.Uri | undefined {
+    const preferred = extractPreferredUri(source, activeEditorUri);
+    if (preferred) {
+      return preferred;
+    }
+
+    const fileFolders = (workspaceFolders ?? []).filter(
+      (folder) => folder.uri.scheme === 'file'
+    );
+    return fileFolders.length === 1 ? fileFolders[0].uri : undefined;
   }
 
   static getUiLanguage(): Language {

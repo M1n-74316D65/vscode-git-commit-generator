@@ -5,6 +5,40 @@ All notable changes to the Git Commit Message Generator extension will be docume
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Replace the `.vscodeignore` blocklist with a strict allowlist so dot-directories and stray files cannot enter the VSIX.
+- Restrict `tsconfig.json` compilation to `src/**/*.ts`.
+- Default `.vscode-test.js` to the `package.json#engines.vscode` floor (`1.90.0`).
+- Upgrade `scripts/verify-vsix.mjs` to enforce an exact archive allowlist, structural manifest parity, 128×128 PNG header checks, and text-doc control-character scans.
+- Retain up to the latest 10 semver-named VSIX artifacts in `scripts/package-vsix.mjs` and verify non-empty output after packaging.
+- Consolidate numeric and default configuration constants in `src/types.ts` and reuse a single-pass `formatMessage` helper in `src/i18n/index.ts`.
+- Extract `resolveScopedDiff` in `src/commands.ts` and enable `matchOnDescription` on the multi-root repository picker.
+- Scale oversized diffs down proportionally in `LLMManager.compressContext` so large diffs converge within a few token-count passes.
+- Remove five unused `en.ts`/`es.ts` message keys and add an automated test guarding against unused catalog keys.
+
+### Fixed
+
+- Pass resource-scoped URIs through configuration commands (`selectModel`, `refreshModels`, `selectStyle`, `toggleGitmojis`, `enableGitmojis`, `disableGitmojis`, `reportIssue`) and avoid `WorkspaceFolder` updates for URIs outside workspace folders.
+- Match scoped `modelFamily` changes in `onDidChangeConfiguration` so folder-scoped model picks do not clear the saved `modelId`.
+- Ignore mismatched global `modelId` entries when a workspace or folder overrides `gitCommitGenerator.modelFamily`.
+- Invalidate `GitManager.cachedGitPath` when `git.path` changes or on deactivation, and open unopened repositories via `git.openRepository` in `setCommitMessage`.
+- Resolve the nearest existing ancestor in `tryRealpath` for deleted or unsaved paths inside symlinked repository roots, and ignore non-`file:` URIs in `resolveRepository`.
+- Prevent `parseCommitMessage` from truncating bodies containing mid-line triple backticks, support 4-backtick outer fences, and stop `cleanSubject` from stripping separate quoted phrases.
+- Check cancellation immediately after `model.countTokens` in `compressContext` so cancelled runs do not emit `diffTooLarge`.
+- Use `reportIssueTitle` as the modal title with `reportIssuePreview` in `detail`, map retryable non-rate-limit LM errors to `maxRetriesExceeded`, and align Atom Gitmoji guidance with shortcodes.
+- Serialize `.github/workflows/publish.yml` with `concurrency` and gate Marketplace publishing on `push` tags or `workflow_dispatch` with `publish: true`.
+- Deduplicate `NotificationManager.showError` by `Error` object identity across differing messages.
+
+### Security
+
+- Batch tracked diff `includePathspecs` when pathspec budgets overflow so excluded files are never diffed by Git.
+- Skip untracked symlinks during `git diff --no-index`, isolate transient per-file untracked diff errors, and add `diff.relative=false`, `--submodule=short`, and `--no-show-signature` to Git invocations.
+- Normalize consecutive slashes, parse `/dev/null` and `Binary files` headers, and fail closed on unparseable diff sections in `src/glob.ts`.
+- Redact single-token HTTPS credentials and `glpat-`/`xox*` tokens in `LogManager.sanitizeMessage`.
+
 ## [1.4.0] - 2026-12-07
 
 ### Added

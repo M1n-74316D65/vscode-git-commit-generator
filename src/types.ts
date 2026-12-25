@@ -36,6 +36,16 @@ export const DEFAULT_EXCLUDE_FILES: readonly string[] = [
   '**/.env*',
 ];
 
+export const DEFAULT_BODY_THRESHOLD = 5;
+export const MIN_BODY_THRESHOLD = 1;
+export const MAX_BODY_THRESHOLD = 50;
+
+export const DEFAULT_RECENT_COMMITS_COUNT = 10;
+export const MIN_RECENT_COMMITS_COUNT = 0;
+export const MAX_RECENT_COMMITS_COUNT = 50;
+
+export const DEFAULT_MODEL_FAMILY = 'gpt-4o';
+
 export interface GenerationContext {
   diff: string;
   language: SupportedLanguage;

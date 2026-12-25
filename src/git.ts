@@ -1,8 +1,15 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
+import * as path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { GitDiff, GitDiffStats } from './types';
+import {
+  DEFAULT_RECENT_COMMITS_COUNT,
+  GitDiff,
+  GitDiffStats,
+  MAX_RECENT_COMMITS_COUNT,
+  MIN_RECENT_COMMITS_COUNT,
+} from './types';
 import { createGlobMatcher, filterDiffSections } from './glob';
 import { LogManager } from './logger';
 
@@ -18,8 +25,6 @@ const MAX_UNTRACKED_FILES = 100;
 const MAX_UNTRACKED_TOTAL_DIFF_BYTES = 4 * 1024 * 1024; // 4MB total untracked diff output
 const MAX_PATHSPEC_ARGS = 256;
 const MAX_PATHSPEC_BYTES = 16 * 1024;
-const DEFAULT_RECENT_COMMITS_COUNT = 10;
-const MAX_RECENT_COMMITS_COUNT = 50;
 
 const SAFE_GIT_DIFF_CONFIG_ARGS = [
   '-c',
@@ -30,6 +35,8 @@ const SAFE_GIT_DIFF_CONFIG_ARGS = [
   'diff.noprefix=false',
   '-c',
   'diff.mnemonicPrefix=false',
+  '-c',
+  'diff.relative=false',
 ] as const;
 
 const SAFE_GIT_DIFF_FLAGS = [
@@ -38,6 +45,7 @@ const SAFE_GIT_DIFF_FLAGS = [
   '--dst-prefix=b/',
   '--no-ext-diff',
   '--no-textconv',
+  '--submodule=short',
 ] as const;
 
 /**
@@ -49,7 +57,7 @@ export function sanitizeRecentCommitsCount(value: unknown): number {
   if (!Number.isFinite(parsed)) {
     return DEFAULT_RECENT_COMMITS_COUNT;
   }
-  return Math.min(Math.max(Math.round(parsed), 0), MAX_RECENT_COMMITS_COUNT);
+  return Math.min(Math.max(Math.round(parsed), MIN_RECENT_COMMITS_COUNT), MAX_RECENT_COMMITS_COUNT);
 }
 
 export interface GitApiRepository {
@@ -61,6 +69,7 @@ export interface GitApi {
   git?: { path?: string };
   repositories: GitApiRepository[];
   getRepository?: (uri: vscode.Uri) => GitApiRepository | null | undefined;
+  openRepository?: (uri: vscode.Uri) => Thenable<GitApiRepository | null | undefined>;
 }
 
 interface GitCommandError extends Error {
@@ -105,7 +114,21 @@ function tryRealpath(fsPath: string): string {
   try {
     return fs.realpathSync(fsPath);
   } catch {
-    return fsPath;
+    const segments: string[] = [];
+    let current = path.resolve(fsPath);
+    for (;;) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return fsPath;
+      }
+      segments.unshift(path.basename(current));
+      current = parent;
+      try {
+        return path.join(fs.realpathSync(current), ...segments);
+      } catch {
+        continue;
+      }
+    }
   }
 }
 
@@ -197,23 +220,37 @@ function fitsPathspecBudget(pathspecs: readonly string[]): boolean {
   return true;
 }
 
-function sliceToPathspecBudget(pathspecs: readonly string[]): string[] {
-  const result: string[] = [];
-  let totalBytes = 0;
+function chunkPathspecGroups(groups: readonly string[][]): string[][] {
+  const chunks: string[][] = [];
+  let current: string[] = [];
+  let currentBytes = 0;
 
-  for (const spec of pathspecs) {
-    if (result.length >= MAX_PATHSPEC_ARGS) {
-      break;
+  for (const group of groups) {
+    const uniqueSpecs = [...new Set(group)];
+    const groupBytes = uniqueSpecs.reduce(
+      (sum, spec) => sum + Buffer.byteLength(spec, 'utf8') + 1,
+      0
+    );
+
+    if (
+      current.length > 0 &&
+      (current.length + uniqueSpecs.length > MAX_PATHSPEC_ARGS ||
+        currentBytes + groupBytes > MAX_PATHSPEC_BYTES)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
     }
-    const specBytes = Buffer.byteLength(spec, 'utf8') + 1;
-    if (totalBytes + specBytes > MAX_PATHSPEC_BYTES) {
-      break;
-    }
-    totalBytes += specBytes;
-    result.push(spec);
+
+    current.push(...uniqueSpecs);
+    currentBytes += groupBytes;
   }
 
-  return result;
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+
+  return chunks;
 }
 
 async function runGit(
@@ -290,6 +327,10 @@ export class GitManager {
 
   constructor(cwd: string) {
     this.cwd = cwd;
+  }
+
+  static clearCachedGitPath(): void {
+    this.cachedGitPath = undefined;
   }
 
   /**
@@ -414,7 +455,7 @@ export class GitManager {
     git: GitApi,
     preferredUri?: vscode.Uri
   ): GitApiRepository | undefined {
-    if (!preferredUri) {
+    if (!preferredUri || preferredUri.scheme !== 'file') {
       return git.repositories.length === 1 ? git.repositories[0] : undefined;
     }
 
@@ -457,6 +498,8 @@ export class GitManager {
         'color.ui=false',
         '-c',
         'core.quotepath=false',
+        '-c',
+        'diff.relative=false',
         'diff',
         '--no-color',
         '--no-ext-diff',
@@ -591,6 +634,7 @@ export class GitManager {
           'log',
           '--no-color',
           '--no-decorate',
+          '--no-show-signature',
           '--format=%h %s',
           '-n',
           String(safeCount),
@@ -636,6 +680,8 @@ export class GitManager {
         'color.ui=false',
         '-c',
         'core.quotepath=false',
+        '-c',
+        'diff.relative=false',
         'diff',
         '--no-color',
         '--no-ext-diff',
@@ -657,7 +703,7 @@ export class GitManager {
 
     const isExcluded = createGlobMatcher(excludePatterns);
     const excludedPaths = new Set<string>();
-    const includedPaths = new Set<string>();
+    const includedEntryGroups: string[][] = [];
 
     for (const entry of entries) {
       if (entry.paths.some((filePath) => isExcluded(filePath))) {
@@ -665,13 +711,11 @@ export class GitManager {
           excludedPaths.add(filePath);
         }
       } else {
-        for (const filePath of entry.paths) {
-          includedPaths.add(filePath);
-        }
+        includedEntryGroups.push(entry.paths.map((filePath) => `:(literal)${filePath}`));
       }
     }
 
-    if (includedPaths.size === 0) {
+    if (includedEntryGroups.length === 0) {
       return '';
     }
 
@@ -686,20 +730,16 @@ export class GitManager {
       return runGit([...baseDiffArgs, '--', '.', ...excludePathspecs], this.cwd, [0], signal);
     }
 
-    const includePathspecs = [...includedPaths].map((filePath) => `:(literal)${filePath}`);
-    if (fitsPathspecBudget(includePathspecs)) {
-      return runGit([...baseDiffArgs, '--', ...includePathspecs], this.cwd, [0], signal);
+    const chunks = chunkPathspecGroups(includedEntryGroups);
+    const parts: string[] = [];
+    for (const chunk of chunks) {
+      const output = await runGit([...baseDiffArgs, '--', ...chunk], this.cwd, [0], signal);
+      const trimmed = output.replace(/\n+$/, '');
+      if (trimmed) {
+        parts.push(trimmed);
+      }
     }
-
-    const budgetedExcludes = sliceToPathspecBudget(excludePathspecs);
-    return runGit(
-      budgetedExcludes.length > 0
-        ? [...baseDiffArgs, '--', '.', ...budgetedExcludes]
-        : [...baseDiffArgs, '--'],
-      this.cwd,
-      [0],
-      signal
-    );
+    return parts.join('\n');
   }
 
   private async getUntrackedDiff(
@@ -744,10 +784,14 @@ export class GitManager {
     throwIfAborted(signal);
     const isExcluded = createGlobMatcher(excludePatterns);
 
-    const eligiblePaths = nulSeparatedPaths
-      .split('\0')
-      .filter(Boolean)
-      .filter((filePath) => !isExcluded(filePath));
+    const eligiblePaths = [
+      ...new Set(
+        nulSeparatedPaths
+          .split('\0')
+          .filter(Boolean)
+          .filter((filePath) => !isExcluded(filePath))
+      ),
+    ];
 
     let skippedByFileCount = 0;
     let skippedOversized = 0;
@@ -782,9 +826,9 @@ export class GitManager {
         }
 
         const isDirectory = (stat.type & vscode.FileType.Directory) !== 0;
-        const isSupportedFile =
-          (stat.type & (vscode.FileType.File | vscode.FileType.SymbolicLink)) !== 0;
-        if (isDirectory || !isSupportedFile) {
+        const isSymbolicLink = (stat.type & vscode.FileType.SymbolicLink) !== 0;
+        const isRegularFile = (stat.type & vscode.FileType.File) !== 0;
+        if (isDirectory || isSymbolicLink || !isRegularFile) {
           return '';
         }
 
@@ -794,20 +838,31 @@ export class GitManager {
         }
 
         const diffTarget = filePath === '-' ? './-' : filePath;
-        const section = await runGit(
-          [
-            ...SAFE_GIT_DIFF_CONFIG_ARGS,
-            'diff',
-            ...SAFE_GIT_DIFF_FLAGS,
-            '--no-index',
-            '--',
-            '/dev/null',
-            diffTarget,
-          ],
-          this.cwd,
-          [0, 1],
-          signal
-        );
+        let section: string;
+        try {
+          section = await runGit(
+            [
+              ...SAFE_GIT_DIFF_CONFIG_ARGS,
+              'diff',
+              ...SAFE_GIT_DIFF_FLAGS,
+              '--no-index',
+              '--',
+              '/dev/null',
+              diffTarget,
+            ],
+            this.cwd,
+            [0, 1],
+            signal
+          );
+        } catch (error) {
+          if (signal?.aborted || isAbortError(error)) {
+            throw error;
+          }
+          LogManager.warn(
+            `Skipped untracked file diff due to error (${LogManager.describeError(error)})`
+          );
+          return '';
+        }
 
         const sectionBytes = Buffer.byteLength(section, 'utf8');
         if (totalDiffBytes + sectionBytes > MAX_UNTRACKED_TOTAL_DIFF_BYTES) {
@@ -844,13 +899,11 @@ export class GitManager {
         return false;
       }
 
-      const repositories = git.repositories;
-      if (!repositories || repositories.length === 0) {
-        LogManager.error('No Git repositories are available');
-        return false;
+      const repoUri = vscode.Uri.file(this.cwd);
+      let repo = GitManager.resolveRepository(git, repoUri);
+      if (!repo && typeof git.openRepository === 'function') {
+        repo = (await git.openRepository(repoUri)) ?? undefined;
       }
-
-      const repo = GitManager.resolveRepository(git, vscode.Uri.file(this.cwd));
       if (!repo) {
         LogManager.error('No matching Git repository is available for the target path');
         return false;

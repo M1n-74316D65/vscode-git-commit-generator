@@ -1,48 +1,11 @@
-# Development files
-.vscode/**
-.vscode-test/**
-.vscode-test.js
-node_modules/**
-scripts/**
-.git/**
-.gitignore
-AGENTS.md
-bun.lock
-package-lock.json
-
-# Source files (compiled to out/)
-src/**
-tsconfig.json
-**/*.map
-**/*.ts
-out/test/**
-
-# Build configs
-.eslintrc.json
-.yarnrc
-webpack.config.js
-
-# Documentation and misc
-vsc-extension-quickstart.md
-CONTRIBUTING.md
-.github/**
-.crush/**
-.opencode/**
-.agents/**
-.codex/**
-
-# OS files
-.DS_Store
-Thumbs.db
-
-# Logs
-*.log
-npm-debug.log*
-
-# Packaging artifacts
-*.vsix
-artifacts/**
-
-# Only the Marketplace icon is needed at runtime
-resources/**
+# Ignore everything by default, then explicitly allow runtime and listing files
+**
+!package.json
+!package.nls.json
+!package.nls.*.json
+!README.md
+!CHANGELOG.md
+!LICENSE
 !resources/icon.png
+!out/*.js
+!out/!(test)/**/*.js

@@ -7,6 +7,7 @@ import { promisify } from 'util';
 import { suite, test } from 'mocha';
 import * as vscode from 'vscode';
 import { GitApi, GitManager, sanitizeRecentCommitsCount } from '../git';
+import { resolveScopedDiff } from '../commands';
 
 const execFileAsync = promisify(execFile);
 
@@ -278,6 +279,7 @@ suite('Git Manager', () => {
     try {
       await runTestGit(['config', 'color.ui', 'always'], root);
       await runTestGit(['config', 'log.decorate', 'full'], root);
+      await runTestGit(['config', 'log.showSignature', 'true'], root);
 
       const manager = new GitManager(root);
       assert.deepStrictEqual(await manager.getRecentCommits(5), []);
@@ -317,6 +319,179 @@ suite('Git Manager', () => {
           error instanceof Error &&
           (error.name === 'AbortError' || (error as NodeJS.ErrnoException).code === 'ABORT_ERR')
       );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('resolveRepositoryRoot matches deleted descendant paths inside a symlinked repository root', () => {
+    const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), 'git-commit-gen-symlink-root-'));
+    const realRoot = path.join(tmpParent, 'real-repo');
+    const symlinkRoot = path.join(tmpParent, 'link-repo');
+    fs.mkdirSync(realRoot);
+    fs.symlinkSync(realRoot, symlinkRoot, 'dir');
+
+    try {
+      const missingDescendant = vscode.Uri.file(path.join(symlinkRoot, 'deleted', 'missing.ts'));
+      assert.strictEqual(
+        GitManager.resolveRepositoryRoot([realRoot], missingDescendant),
+        realRoot
+      );
+    } finally {
+      fs.rmSync(tmpParent, { recursive: true, force: true });
+    }
+  });
+
+  test('resolveRepository ignores non-file URIs and falls back only for a single repository', () => {
+    const repoA = { rootUri: vscode.Uri.file('/workspace/repo-a'), inputBox: { value: '' } };
+    const repoB = { rootUri: vscode.Uri.file('/workspace/repo-b'), inputBox: { value: '' } };
+    const outputUri = vscode.Uri.parse('output:extension-output-logs');
+
+    assert.strictEqual(
+      GitManager.resolveRepository({ repositories: [repoA] }, outputUri),
+      repoA
+    );
+    assert.strictEqual(
+      GitManager.resolveRepository({ repositories: [repoA, repoB] }, outputUri),
+      undefined
+    );
+  });
+
+  test('setCommitMessage opens an unopened repository via git.openRepository when available', async () => {
+    const repoRoot = path.join(os.tmpdir(), 'git-commit-gen-open-repo');
+    const openedRepo = {
+      rootUri: vscode.Uri.file(repoRoot),
+      inputBox: { value: '' },
+    };
+    let openCalledWith: string | undefined;
+    const fakeGitApi: GitApi = {
+      repositories: [],
+      openRepository: async (uri: vscode.Uri) => {
+        openCalledWith = uri.fsPath;
+        return openedRepo;
+      },
+    };
+    const originalGetExtension = vscode.extensions.getExtension;
+    vscode.extensions.getExtension = ((id: string) => {
+      if (id === 'vscode.git') {
+        return {
+          isActive: true,
+          exports: { getAPI: () => fakeGitApi },
+        } as unknown as vscode.Extension<unknown>;
+      }
+      return originalGetExtension(id);
+    }) as typeof vscode.extensions.getExtension;
+
+    try {
+      const ok = await new GitManager(repoRoot).setCommitMessage('feat: opened repo');
+      assert.strictEqual(ok, true);
+      assert.strictEqual(openCalledWith, repoRoot);
+      assert.strictEqual(openedRepo.inputBox.value, 'feat: opened repo');
+    } finally {
+      vscode.extensions.getExtension = originalGetExtension;
+    }
+  });
+
+  test('getDiff("all") skips untracked symlinks pointing to excluded secret files', async () => {
+    const root = await initTempRepo('git-commit-gen-symlink-untracked-');
+
+    try {
+      fs.writeFileSync(path.join(root, 'base.txt'), 'base\n');
+      await runTestGit(['add', 'base.txt'], root);
+      await commitNoSign(root, 'initial');
+
+      fs.writeFileSync(path.join(root, '.env'), 'SECRET=top_secret\n');
+      fs.symlinkSync(path.join(root, '.env'), path.join(root, 'notes.txt'));
+      fs.writeFileSync(path.join(root, 'visible.txt'), 'safe\n');
+
+      const diff = await new GitManager(root).getDiff('all', ['**/.env*']);
+      assert.ok(diff);
+      assert.ok(diff.content.includes('visible.txt'));
+      assert.ok(!diff.content.includes('notes.txt'));
+      assert.ok(!diff.content.includes('SECRET=top_secret'));
+      assert.strictEqual(diff.stats.filesChanged, 1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('getDiff("all") batches includePathspecs beyond 256 files without leaking excluded files', async () => {
+    const root = await initTempRepo('git-commit-gen-batch-pathspec-');
+
+    try {
+      const excludedDir = path.join(root, 'excluded');
+      const includedDir = path.join(root, 'src');
+      fs.mkdirSync(excludedDir);
+      fs.mkdirSync(includedDir);
+
+      const fileCount = 266;
+      for (let i = 0; i < fileCount; i++) {
+        fs.writeFileSync(path.join(excludedDir, `f-${i}.log`), `old-secret-${i}\n`);
+        fs.writeFileSync(path.join(includedDir, `f-${i}.ts`), `export const n${i} = 0;\n`);
+      }
+      await runTestGit(['add', '.'], root);
+      await commitNoSign(root, 'initial bulk files');
+
+      for (let i = 0; i < fileCount; i++) {
+        fs.writeFileSync(path.join(excludedDir, `f-${i}.log`), `new-secret-${i}\n`);
+        fs.writeFileSync(path.join(includedDir, `f-${i}.ts`), `export const n${i} = 1;\n`);
+      }
+
+      const diff = await new GitManager(root).getDiff('all', ['excluded/**']);
+      assert.ok(diff);
+      assert.strictEqual(diff.stats.filesChanged, fileCount);
+      assert.ok(!diff.content.includes('new-secret-'));
+      assert.ok(diff.content.includes('src/f-0.ts'));
+      assert.ok(diff.content.includes(`src/f-${fileCount - 1}.ts`));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('resolveScopedDiff handles auto, allStagedExcluded, staged, and empty scopes', async () => {
+    const root = await initTempRepo('git-commit-gen-scoped-diff-');
+
+    try {
+      fs.writeFileSync(path.join(root, 'base.txt'), 'v1\n');
+      await runTestGit(['add', 'base.txt'], root);
+      await commitNoSign(root, 'initial');
+
+      const manager = new GitManager(root);
+
+      // Nothing staged and clean working tree
+      const emptyStaged = await resolveScopedDiff('staged', manager, ['**/.env*']);
+      assert.deepStrictEqual(emptyStaged, { kind: 'empty', scope: 'staged' });
+      const emptyAuto = await resolveScopedDiff('auto', manager, ['**/.env*']);
+      assert.deepStrictEqual(emptyAuto, { kind: 'empty', scope: 'all' });
+
+      // Unstaged edit only -> auto falls through to 'all'
+      fs.writeFileSync(path.join(root, 'base.txt'), 'v2-unstaged\n');
+      const autoAll = await resolveScopedDiff('auto', manager, ['**/.env*']);
+      assert.strictEqual(autoAll.kind, 'diff');
+      if (autoAll.kind === 'diff') {
+        assert.strictEqual(autoAll.scope, 'all');
+        assert.ok(autoAll.diff.content.includes('v2-unstaged'));
+      }
+
+      // Only excluded file staged + unstaged edit -> auto and staged return allStagedExcluded
+      fs.writeFileSync(path.join(root, '.env'), 'SECRET=1\n');
+      await runTestGit(['add', '.env'], root);
+      const autoExcluded = await resolveScopedDiff('auto', manager, ['**/.env*']);
+      assert.deepStrictEqual(autoExcluded, { kind: 'allStagedExcluded' });
+      const stagedExcluded = await resolveScopedDiff('staged', manager, ['**/.env*']);
+      assert.deepStrictEqual(stagedExcluded, { kind: 'allStagedExcluded' });
+
+      // Non-excluded staged file -> auto picks staged only
+      fs.writeFileSync(path.join(root, 'feat.ts'), 'export const a = 1;\n');
+      await runTestGit(['add', 'feat.ts'], root);
+      const autoStaged = await resolveScopedDiff('auto', manager, ['**/.env*']);
+      assert.strictEqual(autoStaged.kind, 'diff');
+      if (autoStaged.kind === 'diff') {
+        assert.strictEqual(autoStaged.scope, 'staged');
+        assert.ok(autoStaged.diff.content.includes('feat.ts'));
+        assert.ok(!autoStaged.diff.content.includes('v2-unstaged'));
+        assert.ok(!autoStaged.diff.content.includes('SECRET=1'));
+      }
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

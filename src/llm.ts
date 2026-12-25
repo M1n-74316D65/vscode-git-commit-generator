@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { GenerationContext, CommitMessage, CommitStyle, SupportedLanguage } from './types';
 import { ConfigManager } from './config';
+import { formatMessage } from './i18n';
 import { LogManager } from './logger';
 import { NotificationManager } from './notifications';
 
@@ -307,7 +308,7 @@ export class LLMManager {
   private static cacheEpoch = 0;
   private static modelFamilyUpdateDepth = 0;
   private static pendingInternalModelFamily:
-    | { family: string; expiresAt: number }
+    | { family: string; scope?: vscode.ConfigurationScope; expiresAt: number }
     | null = null;
 
   static initialize(context: vscode.ExtensionContext): void {
@@ -330,7 +331,8 @@ export class LLMManager {
    */
   static async withModelFamilyUpdate<T>(
     fn: () => Promise<T>,
-    expectedFamily?: string
+    expectedFamily?: string,
+    scope?: vscode.ConfigurationScope
   ): Promise<T> {
     const normalizedFamily =
       typeof expectedFamily === 'string' && expectedFamily.trim().length > 0
@@ -341,6 +343,7 @@ export class LLMManager {
     if (normalizedFamily) {
       this.pendingInternalModelFamily = {
         family: normalizedFamily,
+        scope,
         expiresAt: Date.now() + INTERNAL_MODEL_FAMILY_UPDATE_TTL_MS,
       };
     }
@@ -356,6 +359,7 @@ export class LLMManager {
         if (succeeded) {
           this.pendingInternalModelFamily = {
             family: normalizedFamily,
+            scope,
             expiresAt: Date.now() + INTERNAL_MODEL_FAMILY_UPDATE_TTL_MS,
           };
         } else if (this.pendingInternalModelFamily?.family === normalizedFamily) {
@@ -371,9 +375,12 @@ export class LLMManager {
 
   /**
    * Check whether a configuration-change event for `gitCommitGenerator.modelFamily`
-   * matches an in-flight or recently completed internal update.
+   * matches an in-flight or recently completed internal update (scoped when applicable).
    */
-  static consumeInternalModelFamilyUpdate(currentFamily: string): boolean {
+  static shouldIgnoreModelFamilyChange(
+    readFamily: (scope?: vscode.ConfigurationScope) => string = (scope) =>
+      ConfigManager.getConfig(scope).modelFamily
+  ): boolean {
     if (this.modelFamilyUpdateDepth > 0) {
       return true;
     }
@@ -388,12 +395,20 @@ export class LLMManager {
       return false;
     }
 
-    if (pending.family === currentFamily.trim()) {
+    if (pending.family === readFamily(pending.scope).trim()) {
       return true;
     }
 
     this.pendingInternalModelFamily = null;
     return false;
+  }
+
+  /**
+   * Check whether a configuration-change event for `gitCommitGenerator.modelFamily`
+   * matches an in-flight or recently completed internal update.
+   */
+  static consumeInternalModelFamilyUpdate(currentFamily: string): boolean {
+    return this.shouldIgnoreModelFamilyChange(() => currentFamily);
   }
 
   static resetInternalModelFamilyUpdateForTests(): void {
@@ -527,6 +542,9 @@ export class LLMManager {
       const counts = await Promise.all(
         messages.map((message) => model.countTokens(message, cancellationToken))
       );
+      if (cancellationToken?.isCancellationRequested) {
+        throw new vscode.CancellationError();
+      }
       const totalTokens = counts.reduce((sum, count) => sum + count, 0);
 
       if (totalTokens <= tokenBudget) {
@@ -560,7 +578,11 @@ export class LLMManager {
         continue;
       }
 
-      const newLength = Math.floor(working.diff.length * 0.8);
+      const availableForData = Math.max(1, tokenBudget - counts[0]);
+      const dataTokens = Math.max(1, counts[1] ?? totalTokens);
+      const proportional = (availableForData / dataTokens) * 1.15;
+      const stepRatio = Math.min(0.8, Math.max(0.25, proportional));
+      const newLength = Math.floor(working.diff.length * stepRatio);
       if (newLength >= working.diff.length || newLength < MIN_DIFF_CHARS) {
         throw new PromptTooLargeError();
       }
@@ -598,16 +620,19 @@ export class LLMManager {
 
     const epoch = this.cacheEpoch;
 
-    // Strategy 1: Try preferred model by ID
+    // Strategy 1: Try preferred model by ID (only when compatible with scoped modelFamily)
     if (preferredId) {
       const models = await this.selectModelsForStrategy(
         { id: preferredId },
         'id',
         cancellationToken
       );
-      if (models.length > 0) {
-        this.cacheModelsWithEpoch(models, epoch, selectionKey);
-        return models[0];
+      const compatibleModels = preferredFamily
+        ? models.filter((model) => model.family === preferredFamily)
+        : models;
+      if (compatibleModels.length > 0) {
+        this.cacheModelsWithEpoch(compatibleModels, epoch, selectionKey);
+        return compatibleModels[0];
       }
     }
 
@@ -645,7 +670,9 @@ export class LLMManager {
     }
 
     if (preferredId) {
-      const byId = cache.models.find((m) => m.id === preferredId);
+      const byId = cache.models.find(
+        (m) => m.id === preferredId && (!preferredFamily || m.family === preferredFamily)
+      );
       if (byId) {
         return byId;
       }
@@ -767,8 +794,8 @@ export class LLMManager {
             throw new InvalidModelResponseError();
           }
           progress?.report({
-            message: translation.messages.generatingChars.replace(
-              '{0}',
+            message: formatMessage(
+              translation.messages.generatingChars,
               String(fullMessage.length)
             ),
           });
@@ -797,9 +824,11 @@ export class LLMManager {
         }
 
         progress?.report({
-          message: translation.progress.retrying
-            .replace('{0}', String(attempt))
-            .replace('{1}', String(MAX_RETRIES - 1)),
+          message: formatMessage(
+            translation.progress.retrying,
+            String(attempt),
+            String(MAX_RETRIES - 1)
+          ),
         });
 
         // Wait before retrying
@@ -932,7 +961,7 @@ ${gitmojiGuidance}`,
 - Start with a Gitmoji or emoji shortcode that represents the change
 - Example: :sparkles: Add new feature
 - Keep it simple and expressive
-${gitmojiGuidance}`
+- Prefix the subject with an appropriate Gitmoji shortcode (for example: :sparkles:, :bug:, :memo:, :recycle:, :zap:, :white_check_mark:, :wrench:)`
         : `Use Atom Editor style without emojis: Subject
 - Keep it simple, clear, and expressive
 - Example: Add new feature
@@ -1012,10 +1041,10 @@ ${gitmojiGuidance}`,
    */
   static parseCommitMessage(fullMessage: string): CommitMessage {
     const unified = fullMessage.replace(/\r\n?/g, '\n');
-    const fenceMatch = unified.match(/^```[^\n]*\n([\s\S]*?)\n?```[ \t]*$/m);
+    const fenceMatch = unified.match(/^[ \t]*(`{3,})[^\n]*\n([\s\S]*?)\n[ \t]*\1[ \t]*$/m);
     const normalized = (
       fenceMatch
-        ? fenceMatch[1]
+        ? fenceMatch[2]
         : unified
             .trim()
             .replace(/^```[^\n]*\n?/, '')
@@ -1070,12 +1099,15 @@ ${gitmojiGuidance}`,
    */
   static cleanSubject(subject: string): string {
     const trimmed = subject.trim();
-    if (
-      trimmed.length >= 2 &&
-      ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-        (trimmed.startsWith("'") && trimmed.endsWith("'")))
-    ) {
-      return trimmed.slice(1, -1).trim();
+    for (const quote of ['"', "'", '`'] as const) {
+      if (
+        trimmed.length >= 2 &&
+        trimmed.startsWith(quote) &&
+        trimmed.endsWith(quote) &&
+        !trimmed.slice(1, -1).includes(quote)
+      ) {
+        return trimmed.slice(1, -1).trim();
+      }
     }
     return trimmed;
   }
@@ -1142,6 +1174,10 @@ ${gitmojiGuidance}`,
 
       if (details.includes('quota')) {
         return translation.messages.quotaExceeded;
+      }
+
+      if (this.isRetryableError(error)) {
+        return translation.messages.maxRetriesExceeded;
       }
     }
 
